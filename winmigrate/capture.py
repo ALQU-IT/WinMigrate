@@ -388,7 +388,31 @@ def _capture_item(
     if item.kind is Kind.FILE:
         if pathutil.normalize_key(root) in own_files:
             return
-        digest, outcome = _add_with_fallback(writer, root, shadow, item.archive_path)
+        drop = item.record.get("drop_keys") if isinstance(item.record, dict) else None
+        staged = None
+        if drop:
+            # A copy without the settings that must not travel, written to a
+            # temporary file and captured from there. The original is not
+            # touched.
+            staged, problem = _stage_without_keys(root, shadow, [str(key) for key in drop])
+            if staged is None:
+                report.failures.append((str(root), problem))
+                log.warning("could not capture %s: %s", root, problem)
+                item.size_bytes = 0
+                item.file_count = 0
+                return
+        try:
+            digest, outcome = _add_with_fallback(
+                writer, staged or root, None if staged else shadow, item.archive_path
+            )
+            size_of = staged or root
+            try:
+                size = os.stat(pathutil.extended(size_of)).st_size
+            except OSError:
+                size = 0
+        finally:
+            if staged is not None:
+                shutil.rmtree(staged.parent, ignore_errors=True)
         if digest is None:
             if outcome == "vanished":
                 report.vanished.append(str(root))
@@ -399,10 +423,6 @@ def _capture_item(
             item.size_bytes = 0
             item.file_count = 0
             return
-        try:
-            size = os.stat(pathutil.extended(root)).st_size
-        except OSError:
-            size = 0
         report.captured_bytes += size
         report.captured_files += 1
         item.digest = digest
@@ -443,6 +463,54 @@ def _capture_item(
     # the profile changed between the scan and the capture.
     item.size_bytes = captured_bytes
     item.file_count = len(digests)
+
+
+def without_keys(data: bytes, keys: list[str]) -> bytes:
+    """``data`` -- a settings file of ``key=value`` lines -- without those keys.
+
+    Matched without regard to case, and on the key alone: a line is dropped
+    when what stands before its ``=`` is one of ``keys``. Everything else
+    keeps its exact bytes, line endings and all, so the program reads back the
+    same file less those lines. UTF-16 files, which some Windows programs
+    write, are read as such and written back the same way.
+    """
+    wanted = {key.strip().lower() for key in keys}
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+        text = data.decode(encoding)
+        lines = text.splitlines(keepends=True)
+        kept = [line for line in lines if _key_of(line) not in wanted]
+        return "".join(kept).encode(encoding)
+    # Byte for byte otherwise. Latin-1 maps every byte to one character and
+    # back, so a key can be read without knowing the file's own encoding.
+    lines = data.splitlines(keepends=True)
+    kept = [line for line in lines if _key_of(line.decode("latin-1")) not in wanted]
+    return b"".join(kept)
+
+
+def _key_of(line: str) -> str:
+    key, separator, _value = line.partition("=")
+    return key.strip().lower() if separator else ""
+
+
+def _stage_without_keys(real: Path, shadow, keys: list[str]) -> tuple[Path | None, str]:
+    """A temporary copy of ``real`` without ``keys``. ``(path, "")`` or ``(None, why)``."""
+    import tempfile  # noqa: PLC0415
+
+    data = None
+    problem = "vanished"
+    for source in ([shadow.map(real)] if shadow is not None else []) + [real]:
+        try:
+            data = Path(pathutil.extended(source)).read_bytes()
+            break
+        except OSError as exc:
+            problem = exc.strerror or str(exc)
+    if data is None:
+        return None, problem
+    folder = Path(tempfile.mkdtemp(prefix="winmigrate-scrub-"))
+    staged = folder / real.name
+    staged.write_bytes(without_keys(data, keys))
+    return staged, ""
 
 
 def _tree_files(item: Item, root: Path, config: ScanConfig, env: Environment, scan: ScanResult):

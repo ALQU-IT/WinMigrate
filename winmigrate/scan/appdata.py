@@ -60,6 +60,15 @@ class AppLocation:
     secret: bool = False
     #: Shown on the restore side when the program has to exist first.
     needs_program: str = ""
+    #: One file in that folder rather than all of it: where a folder mixes
+    #: what makes a program yours with what it can rebuild, or with what it
+    #: must not carry.
+    file: str = ""
+    #: Settings in ``file`` left out when it is copied -- a sign-in token,
+    #: say -- matched without regard to case against each ``key=`` line. The
+    #: rest of the file travels as it was. Signing in stays the person's own
+    #: step on the new machine.
+    drop_keys: tuple[str, ...] = ()
 
 
 #: What travels. Ordered by how much somebody would miss it.
@@ -172,6 +181,82 @@ LOCATIONS: tuple[AppLocation, ...] = (
         needs_program="KeePass",
     ),
     AppLocation(
+        slot="audacity_macros",
+        parts=("audacity", "Macros"),
+        title="Audacity macros",
+        why="The chains of effects you built to run on a file in one go.",
+        needs_program="Audacity",
+    ),
+    AppLocation(
+        slot="audacity_settings",
+        parts=("audacity",),
+        file="audacity.cfg",
+        title="Audacity settings",
+        why=(
+            "Preferences, devices, shortcuts and recent files. The audio.com "
+            "sign-in kept in the same file is left out, so you sign in again "
+            "yourself."
+        ),
+        drop_keys=("refreshToken",),
+        needs_program="Audacity",
+    ),
+    AppLocation(
+        slot="bambu_presets",
+        parts=("BambuStudio", "user"),
+        title="Bambu Studio presets",
+        why=(
+            "Your own printer, filament and process presets -- the settings "
+            "behind every good print, which Bambu Studio cannot download back."
+        ),
+        needs_program="Bambu Studio",
+    ),
+    AppLocation(
+        slot="bambu_settings",
+        parts=("BambuStudio",),
+        file="BambuStudio.conf",
+        title="Bambu Studio settings and printers",
+        why=(
+            "The app's settings and the printers it connects to, with each "
+            "printer's access code. That code works like a password, so this "
+            "travels in the encrypted payload only."
+        ),
+        secret=True,
+        needs_program="Bambu Studio",
+    ),
+    AppLocation(
+        slot="g_hub",
+        parts=("LGHUB",),
+        file="settings.db",
+        title="Logitech G HUB profiles",
+        why=(
+            "Every device profile, macro, button assignment and lighting effect, "
+            "all in this one file. It may also hold your Logitech sign-in, so it "
+            "travels in the encrypted payload only."
+        ),
+        local=True,
+        secret=True,
+        needs_program="Logitech G HUB",
+    ),
+    AppLocation(
+        slot="roblox_plugins",
+        parts=("Roblox", "Plugins"),
+        title="Roblox Studio local plugins",
+        why=(
+            "Plugins saved as files -- often your own code. Plugins from the "
+            "Creator Store come back by signing in to Studio."
+        ),
+        local=True,
+        needs_program="Roblox Studio",
+    ),
+    AppLocation(
+        slot="roblox_plugin_settings",
+        parts=("Roblox", "InstalledPlugins", "0"),
+        title="Roblox Studio plugin settings",
+        why="What the local plugins remember between sessions.",
+        local=True,
+        needs_program="Roblox Studio",
+    ),
+    AppLocation(
         slot="filezilla",
         parts=("FileZilla",),
         title="FileZilla sites",
@@ -197,18 +282,26 @@ def scan_app_data(env: Environment, files_only: bool = False):
 
 def path_for(env: Environment, location: AppLocation) -> Path:
     root = env.appdata_local() if location.local else env.appdata_roaming()
-    return root.joinpath(*location.parts)
+    folder = root.joinpath(*location.parts)
+    return folder / location.file if location.file else folder
 
 
 def _item_for(env: Environment, location: AppLocation, files_only: bool) -> Item | None:
     path = path_for(env, location)
-    if not path.is_dir():
-        return None
-    try:
-        if not any(path.iterdir()):
+    if location.file:
+        try:
+            if not path.is_file() or path.stat().st_size == 0:
+                return None
+        except OSError:
             return None
-    except OSError:
-        return None
+    else:
+        if not path.is_dir():
+            return None
+        try:
+            if not any(path.iterdir()):
+                return None
+        except OSError:
+            return None
     relative = pathutil.relative_within(path, env.profile_root)
     if relative is None or relative == ".":
         log.warning("%s is outside the profile root; not captured", path)
@@ -230,7 +323,7 @@ def _item_for(env: Environment, location: AppLocation, files_only: bool) -> Item
     item = Item(
         id=f"appdata:{location.slot}",
         category=Category.APP_DATA,
-        kind=Kind.TREE,
+        kind=Kind.FILE if location.file else Kind.TREE,
         title=location.title,
         source_path=str(path),
         archive_path=archive,
@@ -241,7 +334,15 @@ def _item_for(env: Environment, location: AppLocation, files_only: bool) -> Item
             notes=[location.why],
         ),
         notes=notes,
+        # Read by the capture: settings in the file that are not copied.
+        record={"drop_keys": list(location.drop_keys)} if location.drop_keys else None,
     )
+    if location.file:
+        try:
+            item.size_bytes = path.stat().st_size
+            item.file_count = 1
+        except OSError:
+            pass
     if location.secret and files_only:
         from ..models import Action, SkipReason  # noqa: PLC0415
 

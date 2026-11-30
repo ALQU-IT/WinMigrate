@@ -1403,3 +1403,52 @@ def test_a_second_run_reports_progress_for_files_already_there(
     assert report.restored_files == 0 and report.skipped_existing > 0
     assert sum(size for _title, size in second) == sum(first) > 0
     assert all(title for title, _size in second)
+
+
+# --- a setting that must not travel ------------------------------------------
+def test_a_sign_in_line_is_left_out_and_everything_else_is_kept_byte_for_byte():
+    data = (
+        b"[Prefs]\r\nSampleRate=48000\r\n"
+        b"[cloud/audiocom]\r\nrefreshToken=eyJ-SECRET\r\nRefreshToken = SECRET2\n"
+        b"Name=caf\xe9\r\n"
+    )
+    kept = capture_mod.without_keys(data, ["refreshToken"])
+    assert kept == b"[Prefs]\r\nSampleRate=48000\r\n[cloud/audiocom]\r\nName=caf\xe9\r\n"
+
+    utf16 = "[cloud]\r\nrefreshToken=x\r\nA=ü\r\n".encode("utf-16")
+    assert capture_mod.without_keys(utf16, ["refreshtoken"]).decode("utf-16") == (
+        "[cloud]\r\nA=ü\r\n"
+    )
+
+
+def test_audacity_settings_come_back_without_the_audio_com_sign_in(
+    profile: Path, env: Environment, tmp_path: Path
+):
+    """Signing in stays the person's own step on the new machine: the token is
+    not in the bundle at all, not merely encrypted there."""
+    cfg = profile / "AppData" / "Roaming" / "audacity" / "audacity.cfg"
+    cfg.parent.mkdir(parents=True)
+    original = b"[Prefs]\nTheme=dark\n[cloud/audiocom]\nrefreshToken=SECRET-TOKEN\n"
+    cfg.write_bytes(original)
+    import tempfile
+
+    before = set(Path(tempfile.gettempdir()).glob("winmigrate-scrub-*"))
+    config = ScanConfig(profile_root=profile, include_software=False)
+    bundle = tmp_path / "audacity.dat"
+    capture_mod.capture(
+        run_scan(config, env),
+        CaptureOptions(output=bundle, passphrase=PASSPHRASE, use_vss=False), config, env,
+    )
+
+    destination = tmp_path / "new"
+    report = restore_mod.restore(
+        RestoreOptions(bundle=bundle, passphrase=PASSPHRASE, destination=destination)
+    )
+
+    restored = destination / "AppData" / "Roaming" / "audacity" / "audacity.cfg"
+    assert restored.read_bytes() == b"[Prefs]\nTheme=dark\n[cloud/audiocom]\n"
+    assert not report.digest_mismatches
+    # The original on the old machine is untouched.
+    assert cfg.read_bytes() == original
+    # And no temporary copy was left behind.
+    assert set(Path(tempfile.gettempdir()).glob("winmigrate-scrub-*")) == before
