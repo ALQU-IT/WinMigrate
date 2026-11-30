@@ -1294,3 +1294,112 @@ def test_wifi_is_not_added_to_the_wrong_account(
     assert added == [], "Wi-Fi was added for the wrong account"
     (skipped,) = [r for r in report.applied if r.kind == "wifi"]
     assert skipped.outcome is apply_mod.Outcome.SKIPPED and "account" in skipped.detail
+
+
+# --- a capture started twice -------------------------------------------------
+def _wifi_files(tmp_path: Path, *names: str) -> list[Path]:
+    folder = tmp_path / "wifi-export"
+    folder.mkdir(exist_ok=True)
+    files = []
+    for name in names:
+        path = folder / f"{name}.xml"
+        path.write_text(f"<WLANProfile><name>{name}</name></WLANProfile>", encoding="utf-8")
+        files.append(path)
+    return files
+
+
+def test_starting_a_capture_twice_does_not_list_the_wifi_networks_twice(
+    profile: Path, env: Environment, tmp_path: Path
+):
+    """A first attempt that stopped at "that file is already there" and a
+    second one: each exported the networks again and added them again, and
+    the restore then refused the backup as damaged -- after unpacking it all."""
+    scan = run_scan(ScanConfig(profile_root=profile, include_software=False), env)
+    files = _wifi_files(tmp_path, "Wi-Fi-Alise", "Wi-Fi-Home")
+
+    capture_mod.stage_wifi_items(scan, files)
+    capture_mod.stage_wifi_items(scan, files)
+
+    ids = [item.id for item in scan.items if item.id.startswith("wifi:")]
+    assert ids == ["wifi:xml:wi-fi-alise", "wifi:xml:wi-fi-home"]
+    assert [f.id for f in scan.followups].count("wifi:restore") == 1
+
+
+def test_networks_whose_names_differ_only_in_punctuation_keep_apart(
+    profile: Path, env: Environment, tmp_path: Path
+):
+    scan = run_scan(ScanConfig(profile_root=profile, include_software=False), env)
+    capture_mod.stage_wifi_items(scan, _wifi_files(tmp_path, "Wi-Fi-Alise!", "Wi-Fi-Alise#"))
+
+    ids = sorted(item.id for item in scan.items if item.id.startswith("wifi:"))
+    assert ids == ["wifi:xml:wi-fi-alise-", "wifi:xml:wi-fi-alise--2"]
+
+
+def test_a_backup_that_lists_an_item_twice_still_restores(
+    profile: Path, env: Environment, tmp_path: Path
+):
+    """Backups made before the fix above have the repeat in them. Everything in
+    such a backup is sound; refusing it at the very end threw away a restore
+    that had already put every file back."""
+    import copy
+
+    config = ScanConfig(profile_root=profile, include_software=False)
+    scan = run_scan(config, env)
+    capture_mod.stage_wifi_items(scan, _wifi_files(tmp_path, "Wi-Fi-Alise"))
+    # Exactly what the old code did on a second start: the same item again.
+    scan.items.append(copy.deepcopy(next(i for i in scan.items if i.id.startswith("wifi:"))))
+    bundle = tmp_path / "twice.dat"
+    capture_mod.capture(
+        scan, CaptureOptions(output=bundle, passphrase=PASSPHRASE, use_vss=False), config, env
+    )
+
+    destination = tmp_path / "new"
+    report = restore_mod.restore(
+        RestoreOptions(bundle=bundle, passphrase=PASSPHRASE, destination=destination)
+    )
+
+    assert (destination / "WinMigrate-WiFi" / "Wi-Fi-Alise.xml").is_file()
+    assert any("listed 1 item(s) twice" in note.message for note in report.notes)
+    assert not report.digest_mismatches
+    ids = [item["id"] for item in report.manifest["items"]]
+    assert ids.count("wifi:xml:wi-fi-alise") == 1
+    # And the page that lists what to restore lists it once.
+    opened = restore_mod.read_manifest(bundle, PASSPHRASE)
+    assert [i["id"] for i in opened["items"]].count("wifi:xml:wi-fi-alise") == 1
+
+
+def test_two_different_items_under_one_id_are_still_refused():
+    """A repeat is one item twice. Two items claiming one id is a contradiction."""
+    from winmigrate import manifest as manifest_mod
+
+    manifest = {"items": [
+        {"id": "x", "archive_path": "data/a"},
+        {"id": "x", "archive_path": "data/a"},
+        {"id": "y", "archive_path": "data/b"},
+        {"id": "y", "archive_path": "data/c"},
+    ]}
+    assert manifest_mod.drop_repeated_items(manifest) == ["x"]
+    assert [item["id"] for item in manifest["items"]] == ["x", "y", "y"]
+    assert manifest_mod.drop_repeated_items({"items": "nonsense"}) == []
+
+
+def test_a_second_run_reports_progress_for_files_already_there(
+    captured, tmp_path: Path
+):
+    """Run again, a restore finds everything in place and writes nothing. When
+    only writes were reported, the page showed nothing moving for the whole
+    time it took to compare -- and looked stuck."""
+    report, _scan = captured
+    destination = tmp_path / "again"
+    options = RestoreOptions(
+        bundle=report.bundle_path, passphrase=PASSPHRASE, destination=destination
+    )
+    first: list[int] = []
+    restore_mod.restore(options, lambda title, size: first.append(size))
+
+    second: list[tuple[str, int]] = []
+    report = restore_mod.restore(options, lambda title, size: second.append((title, size)))
+
+    assert report.restored_files == 0 and report.skipped_existing > 0
+    assert sum(size for _title, size in second) == sum(first) > 0
+    assert all(title for title, _size in second)

@@ -257,6 +257,40 @@ def validate(manifest: dict[str, Any]) -> None:
             raise ManifestError(f"item {item['id']} has unknown category {item['category']!r}")
 
 
+def drop_repeated_items(manifest: dict[str, Any]) -> list[str]:
+    """Remove the second and later copies of an item listed twice. Returns their ids.
+
+    A capture started twice with one plan wrote the Wi-Fi profiles into it
+    twice, under the same id and the same name in the bundle. The backup is
+    sound -- every file in it is authenticated, and the copies are the same
+    file -- but :func:`validate` rightly refuses a list with one id twice, and
+    refusing it threw away a restore that had already put everything back.
+
+    Only an exact repeat is dropped: the same id *and* the same place in the
+    bundle. Two different items claiming one id are left for :func:`validate`
+    to refuse, because that is not a repeat, it is a contradiction.
+    """
+    items = manifest.get("items") if isinstance(manifest, dict) else None
+    if not isinstance(items, list):
+        return []
+    seen: dict[Any, Any] = {}
+    kept: list[Any] = []
+    dropped: list[str] = []
+    for item in items:
+        if not isinstance(item, dict) or "id" not in item:
+            kept.append(item)
+            continue
+        key = item["id"]
+        if key in seen and seen[key] == item.get("archive_path"):
+            dropped.append(str(key))
+            continue
+        seen.setdefault(key, item.get("archive_path"))
+        kept.append(item)
+    if dropped:
+        manifest["items"] = kept
+    return dropped
+
+
 def item_by_id(manifest: dict[str, Any], item_id: str) -> dict[str, Any]:
     for item in manifest.get("items", []):
         if item.get("id") == item_id:

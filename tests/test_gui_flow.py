@@ -2823,3 +2823,19 @@ def test_installing_after_skipping_goes_back_to_the_list_with_the_ticks_kept(
 
     assert wizard.step is Step.SOFTWARE
     assert wizard.data.software_selected == {"Mozilla.Firefox"}
+
+
+def test_a_second_restore_does_not_open_on_the_first_ones_last_words(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    """ "6.7 GB of 6.7 GB" and the last file's name, left over the empty bar of
+    a restore that had just started again, read as finished and stuck."""
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    wizard.restore_status.configure(text="6.7 GB of 6.7 GB")
+    wizard.restore_detail.configure(text="Wi-Fi-Alise.xml")
+    monkeypatch.setattr(wizard, "_restore_worker", lambda options: None)
+
+    wizard._start_restore()
+
+    assert wizard.restore_status.cget("text") == "Starting\u2026"
+    assert wizard.restore_detail.cget("text") == ""

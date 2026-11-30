@@ -2650,6 +2650,11 @@ class WinMigrateWizard:
         self._restore_total = max(total_bytes, 1)
         self._restore_done_bytes = 0
         self.restore_bar.configure(value=0)
+        # A second run -- after an error, say -- must not open on the first
+        # run's last words. "6.7 GB of 6.7 GB" over an empty bar reads as
+        # finished and stuck at once.
+        self.restore_status.configure(text="Starting\u2026")
+        self.restore_detail.configure(text="")
         options = RestoreOptions(
             bundle=Path(self.bundle_var.get()),
             passphrase=self.bundle_passphrase.get(),

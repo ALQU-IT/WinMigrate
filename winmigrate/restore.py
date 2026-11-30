@@ -203,6 +203,15 @@ def restore(options: RestoreOptions, progress: ProgressCallback | None = None) -
         raise IntegrityError(
             "the bundle contains no manifest: it is incomplete or not a WinMigrate bundle"
         )
+    repeated = manifest_mod.drop_repeated_items(report.manifest)
+    if repeated:
+        log.warning("the backup lists %d item(s) twice: %s", len(repeated), ", ".join(repeated))
+        report.notes.append(Note(
+            Severity.INFO,
+            f"the backup listed {len(repeated)} item(s) twice; each was restored once",
+            "A known fault in older versions when a backup was started a second "
+            "time. Nothing is missing because of it.",
+        ))
     manifest_mod.validate(report.manifest)
     _check_digests(report, written, already_present, unverifiable)
     _collect_followups(report)
@@ -668,14 +677,34 @@ def _restore_member(info, stream, destination: Path, options: RestoreOptions,
                     report: RestoreReport, written: dict[str, str],
                     already_present: dict[str, Path], unverifiable: set[str],
                     progress: ProgressCallback | None) -> None:
+    """Put one file back, and say so -- whatever happened to it.
+
+    Every file reports its bytes when it is done with, not only the ones
+    written. A restore run a second time finds everything already there and
+    writes nothing; when only writes reported, its page sat on whatever the
+    first run had last said, for the whole time it took to compare 6.7 GB,
+    and looked stuck.
+    """
+    shown = _restore_one(
+        info, stream, destination, options, report, written,
+        already_present, unverifiable,
+    )
+    if progress is not None:
+        progress(shown or info.name.rsplit("/", 1)[-1], info.size)
+
+
+def _restore_one(info, stream, destination: Path, options: RestoreOptions,
+                 report: RestoreReport, written: dict[str, str],
+                 already_present: dict[str, Path], unverifiable: set[str]) -> str | None:
+    """The work of :func:`_restore_member`. Returns the name to show for it."""
     target = _target_for(info.name, destination)
     if target is None:
-        return
+        return None
 
     if options.dry_run:
         report.restored_files += 1
         report.restored_bytes += info.size
-        return
+        return target.name
 
     # Files a sync client had not uploaded are the newest copy there is. The
     # new machine may already hold the cloud's older one under the same name;
@@ -703,7 +732,7 @@ def _restore_member(info, stream, destination: Path, options: RestoreOptions,
                 f"{target} differs from the bundle; pass --overwrite to replace it",
             )
         )
-        return
+        return target.name
 
     temporary = target.with_name(target.name + ".winmigrate-part")
     try:
@@ -732,7 +761,7 @@ def _restore_member(info, stream, destination: Path, options: RestoreOptions,
             temporary.unlink(missing_ok=True)
             report.skipped_existing += 1
             written[info.name] = digest.hexdigest()
-            return
+            return target.name
         if compare is not None and keep_both:
             beside = _beside(named, info.size, digest.hexdigest())
             if _same_contents(beside, digest.hexdigest()):
@@ -740,15 +769,13 @@ def _restore_member(info, stream, destination: Path, options: RestoreOptions,
                 temporary.unlink(missing_ok=True)
                 report.skipped_existing += 1
                 written[info.name] = digest.hexdigest()
-                return
+                return target.name
             os.replace(pathutil.extended(temporary), pathutil.extended(beside))
             _note_kept_both(report, named.name, beside)
             written[info.name] = digest.hexdigest()
             report.restored_files += 1
             report.restored_bytes += info.size
-            if progress is not None:
-                progress(beside.name, info.size)
-            return
+            return beside.name
         if compare is not None and not options.overwrite:
             # Same size, different contents -- the case a size check calls
             # "already restored". It is the user's own file, so it is kept.
@@ -763,7 +790,7 @@ def _restore_member(info, stream, destination: Path, options: RestoreOptions,
                     "file; pass --overwrite to replace it",
                 )
             )
-            return
+            return target.name
         os.replace(pathutil.extended(temporary), pathutil.extended(target))
     except OSError as exc:
         # A part-file left in someone's Documents folder is litter, and the next
@@ -775,15 +802,14 @@ def _restore_member(info, stream, destination: Path, options: RestoreOptions,
         report.failures.append((str(target), exc.strerror or str(exc)))
         unverifiable.add(info.name)
         log.warning("could not restore %s: %s", target, exc)
-        return
+        return target.name
 
     written[info.name] = digest.hexdigest()
     report.restored_files += 1
     report.restored_bytes += info.size
     if beside_of is not None:
         _note_kept_both(report, beside_of, target)
-    if progress is not None:
-        progress(target.name, info.size)
+    return target.name
 
 
 #: Headroom left free after a restore, matching what capture keeps. Filling a
@@ -920,7 +946,10 @@ def read_manifest(bundle_path: Path, passphrase: str) -> dict[str, Any]:
     with bundle_mod.BundleReader(bundle_path, passphrase) as reader:
         for info, stream in reader.members():
             if info.name == manifest_mod.MANIFEST_ARCHIVE_NAME and stream is not None:
-                return _load_manifest(stream)
+                manifest = _load_manifest(stream)
+                # Or the restore page lists those items twice.
+                manifest_mod.drop_repeated_items(manifest)
+                return manifest
     raise IntegrityError(
         "the bundle contains no manifest: it is incomplete or not a WinMigrate bundle"
     )

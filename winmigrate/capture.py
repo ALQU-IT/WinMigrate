@@ -468,6 +468,37 @@ def _add_wifi_profiles(scan: ScanResult, env) -> None:  # pragma: no cover - Win
     each profile is captured encrypted-only, and a single follow-up explains the
     netsh re-import.
     """
+    from .models import Severity  # noqa: PLC0415
+    from .scan import wifi as wifi_mod  # noqa: PLC0415
+
+    if not vss.is_windows():
+        return
+    out_dir = wifi_mod.temp_export_dir()
+    files, error = wifi_mod.export_profiles(out_dir)
+    if error or not files:
+        if error:
+            scan.add_note(Severity.WARNING, f"Wi-Fi export failed: {error}")
+        return
+    stage_wifi_items(scan, files)
+
+
+#: Where the Wi-Fi profiles ride in the bundle; encrypted-only.
+WIFI_ARCHIVE_DIR = "secrets/WinMigrate-WiFi"
+
+
+def stage_wifi_items(scan: ScanResult, files: list[Path]) -> None:
+    """Put the exported Wi-Fi profiles into the plan, replacing any put there before.
+
+    A capture can be started more than once with the same plan: a first
+    attempt that stopped at "that file is already there" or "not enough free
+    space", then a second. Each start exports the profiles again, and this
+    used to add them again -- a second item under the same id, which the
+    restore then refused as a damaged backup, after unpacking every file in
+    it. So what an earlier start added is taken out first.
+
+    Ids are also kept apart for profiles whose names differ only in what an
+    id cannot hold: "Alise!" and "Alise?" would both have been wifi:xml:alise-.
+    """
     from .models import (  # noqa: PLC0415
         Category,
         Followup,
@@ -479,26 +510,26 @@ def _add_wifi_profiles(scan: ScanResult, env) -> None:  # pragma: no cover - Win
         Sensitivity,
         Severity,
     )
-    from .scan import wifi as wifi_mod  # noqa: PLC0415
 
-    if not vss.is_windows():
-        return
-    out_dir = wifi_mod.temp_export_dir()
-    files, error = wifi_mod.export_profiles(out_dir)
-    if error or not files:
-        if error:
-            scan.add_note(Severity.WARNING, f"Wi-Fi export failed: {error}")
-        return
+    scan.items = [item for item in scan.items if not item.id.startswith("wifi:xml:")]
+    scan.followups = [followup for followup in scan.followups if followup.id != "wifi:restore"]
+    taken = {item.id for item in scan.items}
     for xml in files:
-        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in xml.stem)
+        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in xml.stem).lower()
+        item_id = f"wifi:xml:{slug}"
+        number = 2
+        while item_id in taken:
+            item_id = f"wifi:xml:{slug}-{number}"
+            number += 1
+        taken.add(item_id)
         scan.items.append(
             Item(
-                id=f"wifi:xml:{slug.lower()}",
+                id=item_id,
                 category=Category.WIFI,
                 kind=Kind.FILE,
                 title=f"Wi-Fi profile — {xml.stem}",
                 source_path=str(xml),
-                archive_path=f"secrets/WinMigrate-WiFi/{xml.name}",
+                archive_path=f"{WIFI_ARCHIVE_DIR}/{xml.name}",
                 sensitivity=Sensitivity.SECRET,
                 restore=RestoreSpec(
                     target=f"%USERPROFILE%\\WinMigrate-WiFi\\{xml.name}",
