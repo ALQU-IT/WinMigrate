@@ -539,15 +539,25 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
             report.applied.extend(apply_mod.apply_environment(records["settings:env_vars"], env=env))
         if any(key in records for key in ("shell:taskbar", "shell:desktop_layout",
                                           "shell:start_menu")):
-            report.applied.extend(
-                apply_mod.apply_shell_layout(
-                    records.get("shell:taskbar"),
-                    records.get("shell:desktop_layout"),
-                    _start_menu_record(records.get("shell:start_menu"), destination),
-                    env=env,
-                    destination=destination,
-                )
+            layout = apply_mod.apply_shell_layout(
+                records.get("shell:taskbar"),
+                records.get("shell:desktop_layout"),
+                _start_menu_record(records.get("shell:start_menu"), destination),
+                env=env,
+                destination=destination,
             )
+            report.applied.extend(layout)
+            artifacts = report.artifacts
+            taskbar_set = any(
+                result.name == "your taskbar" and result.outcome is apply_mod.Outcome.APPLIED
+                for result in layout
+            )
+            if taskbar_set and artifacts is not None and getattr(artifacts, "winget_import", None):
+                # Programs are about to be installed that some of these pins
+                # point at. See apply.keep_taskbar_for_later.
+                apply_mod.keep_taskbar_for_later(
+                    env, records.get("shell:taskbar"), Path(str(artifacts.directory))
+                )
         # Dynamic ids -- one per Chromium browser -- so matched by shape.
         for item_id, browser_record in sorted(records.items()):
             if item_id.startswith("browser:") and item_id.endswith(":profile_list"):

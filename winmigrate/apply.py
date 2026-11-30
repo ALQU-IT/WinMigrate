@@ -517,6 +517,97 @@ def _move_aside(path: Path) -> bool:
         return False
 
 
+#: Where the taskbar waits for the programs on it, inside the install folder.
+TASKBAR_STASH = "taskbar-pins"
+TASKBAND_FILE = "taskband.json"
+
+
+def keep_taskbar_for_later(env, taskbar: dict[str, Any] | None, folder: Path) -> Path | None:
+    """Put the pinned shortcuts and the pin list aside, to set again after the install.
+
+    The taskbar is put back during the restore, before the programs on it
+    exist. Brave's pin, written then, pointed at a Brave that was not there
+    yet -- and by the time Brave was installed its shortcut file had gone,
+    while the pin list still named it: every click on it was "the specified
+    path does not exist". Whatever removes it in between -- Explorer tidying a
+    pin it cannot resolve, or an installer replacing its own shortcut -- the
+    remedy is the same: the shortcuts and the list are kept here, beside the
+    install files, and put back once the programs are installed.
+
+    Nothing here is secret: shortcut files and the pin order, the same things
+    the backup's plaintext listing already describes.
+    """
+    import json  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+
+    from .scan.shell import PINNED_FOLDER  # noqa: PLC0415
+
+    if not isinstance(taskbar, dict) or not isinstance(taskbar.get("values"), dict):
+        return None
+    pinned = env.appdata_roaming().joinpath(*PINNED_FOLDER, "TaskBar")
+    try:
+        shortcuts = sorted(path for path in pinned.glob("*.lnk") if path.is_file())
+    except OSError:
+        return None
+    stash = folder / TASKBAR_STASH
+    try:
+        stash.mkdir(parents=True, exist_ok=True)
+        for shortcut in shortcuts:
+            shutil.copy2(shortcut, stash / shortcut.name)
+        (stash / TASKBAND_FILE).write_text(json.dumps(taskbar), encoding="utf-8")
+    except OSError:
+        log.warning("could not keep the taskbar for after the install", exc_info=True)
+        return None
+    log.info("kept %d pinned shortcut(s) to set again after the install", len(shortcuts))
+    return stash
+
+
+def repin_taskbar(stash: Path, env=None) -> list[Result]:
+    """Set the taskbar again from what :func:`keep_taskbar_for_later` kept.
+
+    A shortcut that has gone is put back; one that is there is left alone,
+    because an installer may just have written a newer one. Then the pin list
+    is written again and Explorer restarted once, so it reads both together.
+    """
+    import json  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+
+    from .scan.shell import PINNED_FOLDER, TASKBAND_KEY, TASKBAND_VALUES  # noqa: PLC0415
+
+    if env is None:  # pragma: no cover -- the live path
+        from .platform_win import Environment  # noqa: PLC0415
+
+        env = Environment.live()
+    try:
+        record = json.loads((stash / TASKBAND_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(record, dict):
+        return []
+    pinned = env.appdata_roaming().joinpath(*PINNED_FOLDER, "TaskBar")
+    returned: list[str] = []
+    try:
+        pinned.mkdir(parents=True, exist_ok=True)
+        for shortcut in sorted(stash.glob("*.lnk")):
+            target = pinned / shortcut.name
+            if not target.exists():
+                shutil.copy2(shortcut, target)
+                returned.append(shortcut.stem)
+    except OSError as exc:
+        return [Result("layout", "your taskbar", Outcome.FAILED,
+                       f"could not put the pinned shortcuts back: {exc}")]
+    result = _write_blobs(env, TASKBAND_KEY, record, "your taskbar", TASKBAND_VALUES)
+    if returned and result.outcome is Outcome.APPLIED:
+        result = Result(
+            "layout", "your taskbar", Outcome.APPLIED,
+            f"set again after the install; {len(returned)} shortcut(s) that had gone "
+            f"were put back ({', '.join(returned[:5])}"
+            + (", ..." if len(returned) > 5 else "") + ")",
+        )
+    log.info("taskbar set again after the install: %s", result.detail or result.outcome.value)
+    return [result, _restart_explorer(env)]
+
+
 def refresh_shell(env=None) -> Result:
     """Restart Explorer again, once the software is actually installed.
 

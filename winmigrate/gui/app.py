@@ -3197,9 +3197,19 @@ class WinMigrateWizard:
         applied = getattr(self.restore_report, "applied", []) or []
         if not any(entry.kind == "layout" for entry in applied):
             return
-        self.restore_report.applied.append(
-            apply_mod.refresh_shell(getattr(self.restore_report, "settings_env", None))
+        env = getattr(self.restore_report, "settings_env", None)
+        artifacts = getattr(self.restore_report, "artifacts", None)
+        stash = (
+            Path(str(artifacts.directory)) / apply_mod.TASKBAR_STASH
+            if artifacts is not None else None
         )
+        if stash is not None and stash.is_dir():
+            # The pins and their shortcuts again, now that the programs exist.
+            self.restore_report.applied = apply_mod.supersede(
+                applied, apply_mod.repin_taskbar(stash, env)
+            )
+        else:
+            self.restore_report.applied.append(apply_mod.refresh_shell(env))
         log.info("taskbar refreshed after the install")
 
     def _reinstall_lines(self, report: Any) -> list[str]:

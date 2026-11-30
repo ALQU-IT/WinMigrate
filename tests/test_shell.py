@@ -391,3 +391,92 @@ def test_a_restore_into_the_profile_itself_writes_the_pins(tmp_path: Path):
 
     assert results[0].outcome is Outcome.APPLIED
     assert env.registry[TASKBAND]["Favorites"] == b"pins"
+
+
+# --- after the install ----------------------------------------------------------
+PINS = ("AppData", "Roaming", "Microsoft", "Internet Explorer", "Quick Launch",
+        "User Pinned", "TaskBar")
+RECORD = {"values": {"Favorites": {"base64": base64.b64encode(b"\x00pins\x00").decode()},
+                     "FavoritesVersion": 3}}
+
+
+def test_the_pins_are_kept_aside_for_after_the_install(tmp_path: Path):
+    env = env_with(tmp_path / "me", pinned=True)
+    folder = tmp_path / "me" / "WinMigrate-Reinstall"
+
+    stash = apply_mod.keep_taskbar_for_later(env, RECORD, folder)
+
+    assert stash == folder / apply_mod.TASKBAR_STASH
+    assert (stash / "Brave.lnk").read_bytes() == b"L\x00\x00\x00"
+    assert (stash / apply_mod.TASKBAND_FILE).is_file()
+    # No taskbar to put back: nothing kept.
+    assert apply_mod.keep_taskbar_for_later(env, None, tmp_path / "other") is None
+
+
+def test_a_shortcut_that_went_missing_before_its_program_arrived_is_put_back(tmp_path: Path):
+    """Brave's pin was set during the restore, before Brave existed; by the time
+    it was installed its shortcut file had gone, and the pin opened "the
+    specified path does not exist". After the install the pins are set again."""
+    env = env_with(tmp_path / "me", pinned=True)
+    pinned = (tmp_path / "me").joinpath(*PINS)
+    (pinned / "Discord.lnk").write_bytes(b"old discord")
+    stash = apply_mod.keep_taskbar_for_later(env, RECORD, tmp_path / "me" / "R")
+    (pinned / "Brave.lnk").unlink()                      # gone by the time Brave arrives
+    (pinned / "Discord.lnk").write_bytes(b"new discord")  # its installer wrote a fresh one
+    env.registry.clear()                                  # and the pin list was rewritten
+
+    taskbar, explorer = apply_mod.repin_taskbar(stash, env)
+
+    assert (pinned / "Brave.lnk").read_bytes() == b"L\x00\x00\x00"
+    # One that is there is left alone: an installer may have just made it.
+    assert (pinned / "Discord.lnk").read_bytes() == b"new discord"
+    assert env.registry[TASKBAND]["Favorites"] == b"\x00pins\x00"
+    assert taskbar.outcome is Outcome.APPLIED and "Brave" in taskbar.detail
+    assert explorer.kind == "layout" and explorer.name == "Explorer"
+
+
+def test_nothing_kept_means_nothing_to_do(tmp_path: Path):
+    assert apply_mod.repin_taskbar(tmp_path / "nothing", env_with(tmp_path / "me")) == []
+
+
+def test_a_restore_with_programs_to_install_keeps_the_taskbar_for_afterwards(
+    tmp_path: Path, monkeypatch
+):
+    from winmigrate import reinstall
+    from winmigrate import restore as restore_mod
+
+    destination = tmp_path / "second"
+    env = env_with(destination, pinned=True)
+    monkeypatch.setattr(restore_mod, "settings_environment", lambda d: env)
+    report = restore_mod.RestoreReport(bundle=tmp_path / "x.dat", destination=destination)
+    report.manifest = {"items": [{"id": "shell:taskbar", "record": RECORD}]}
+    folder = destination / reinstall.ARTIFACTS_DIRECTORY
+    folder.mkdir(parents=True)
+    report.artifacts = reinstall.Artifacts(
+        directory=folder, winget_import=folder / reinstall.WINGET_IMPORT_FILE
+    )
+
+    restore_mod._apply_settings(report, destination)
+
+    assert (folder / apply_mod.TASKBAR_STASH / "Brave.lnk").is_file()
+
+    # With nothing to install there is nothing to wait for, and nothing is kept.
+    other = tmp_path / "third"
+    env2 = env_with(other, pinned=True)
+    monkeypatch.setattr(restore_mod, "settings_environment", lambda d: env2)
+    report2 = restore_mod.RestoreReport(bundle=tmp_path / "x.dat", destination=other)
+    report2.manifest = report.manifest
+    restore_mod._apply_settings(report2, other)
+    assert not (other / reinstall.ARTIFACTS_DIRECTORY).exists()
+
+    # Nor when the only software is a by-hand list: nothing will be installed.
+    third = tmp_path / "fourth"
+    env3 = env_with(third, pinned=True)
+    monkeypatch.setattr(restore_mod, "settings_environment", lambda d: env3)
+    report3 = restore_mod.RestoreReport(bundle=tmp_path / "x.dat", destination=third)
+    report3.manifest = report.manifest
+    by_hand = third / reinstall.ARTIFACTS_DIRECTORY
+    by_hand.mkdir(parents=True)
+    report3.artifacts = reinstall.Artifacts(directory=by_hand, manual_count=3)
+    restore_mod._apply_settings(report3, third)
+    assert not (by_hand / apply_mod.TASKBAR_STASH).exists()

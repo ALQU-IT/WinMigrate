@@ -2839,3 +2839,36 @@ def test_a_second_restore_does_not_open_on_the_first_ones_last_words(
 
     assert wizard.restore_status.cget("text") == "Starting\u2026"
     assert wizard.restore_detail.cget("text") == ""
+
+
+def test_after_the_install_the_taskbar_is_set_again_from_what_was_kept(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    from winmigrate import apply as apply_mod
+    from winmigrate.apply import Outcome, Result
+    from winmigrate.util import process
+
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    _with_software(wizard, tmp_path, ["Brave.Brave"])
+    wizard.restore_report.applied = [Result("layout", "your taskbar", Outcome.APPLIED)]
+    stash = wizard.restore_report.artifacts.directory / apply_mod.TASKBAR_STASH
+    stash.mkdir()
+    repinned: list[Path] = []
+    monkeypatch.setattr(
+        apply_mod, "repin_taskbar",
+        lambda path, env=None: repinned.append(path) or [
+            Result("layout", "your taskbar", Outcome.APPLIED, "set again after the install")
+        ],
+    )
+    monkeypatch.setattr(apply_mod, "refresh_shell", lambda env=None: 1 / 0)
+    monkeypatch.setattr(
+        process, "stream",
+        lambda command, on_line, timeout=0, cancelled=None: process.CommandResult(command, 0, ""),
+    )
+
+    wizard._show(Step.INSTALLING)
+    assert pump(wizard, until=("installed", "install-failed")) == "installed"
+
+    assert repinned == [stash]
+    rows = [r for r in wizard.restore_report.applied if r.name == "your taskbar"]
+    assert [r.detail for r in rows] == ["set again after the install"]

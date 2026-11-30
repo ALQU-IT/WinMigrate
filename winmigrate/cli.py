@@ -852,6 +852,32 @@ def cmd_presets(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+def _put_back_taskbar(directory: Path, console: Console) -> None:
+    """Set the taskbar again now that its programs are installed.
+
+    The restore kept the pinned shortcuts and the pin list beside the install
+    files for this; see apply.keep_taskbar_for_later. Not from the window's
+    elevated helper, which may be another account: the window does it.
+    """
+    from . import apply as apply_mod
+    from . import restore as restore_mod
+
+    stash = directory / apply_mod.TASKBAR_STASH
+    if not stash.is_dir():
+        return
+    results = apply_mod.repin_taskbar(
+        stash, restore_mod.settings_environment(directory.parent)
+    )
+    if results:
+        console.print("\n[bold]Taskbar[/bold]")
+    for result in results:
+        mark = {"applied": "[green]set[/green]", "skipped": "[dim]left[/dim]"}.get(
+            result.outcome.value, f"[red]{result.outcome.value}[/red]"
+        )
+        detail = f" -- {result.detail}" if result.detail else ""
+        console.print(f"  {mark}  {result.name}{detail}")
+
+
 def _put_back_login_programs(directory: Path, console: Console) -> None:
     """Re-add the login programs whose programs this install just brought.
 
@@ -1018,6 +1044,7 @@ def cmd_reinstall(args: argparse.Namespace, console: Console) -> int:
             # whose machine this is. The window puts them back itself.
             if args.results is None:
                 _put_back_login_programs(directory, console)
+                _put_back_taskbar(directory, console)
 
     if args.office is not None:
         if artifacts.office_configuration is None:
