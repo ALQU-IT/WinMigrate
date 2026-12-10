@@ -120,6 +120,7 @@ def run_scan(
     _scan_displays(env, result, progress)
     _scan_wallpaper(env, result, config, progress)
     _scan_personalization(env, result, progress)
+    _scan_notifications(env, result, progress)
     _scan_startup(env, result, config, progress)
     _scan_app_data(env, result, config, progress)
     _scan_shell(env, result, config, progress)
@@ -816,6 +817,18 @@ def _scan_personalization(
 
     _emit(progress, "Reading how Windows is set up")
     items, followups = personalization_mod.scan_personalization(env)
+    result.items.extend(items)
+    result.followups.extend(followups)
+
+
+def _scan_notifications(
+    env: Environment, result: ScanResult, progress: ProgressCallback | None
+) -> None:
+    """Which programs may show notifications, and how."""
+    from . import notifications as notifications_mod  # noqa: PLC0415 -- optional stage
+
+    _emit(progress, "Reading notification preferences")
+    items, followups = notifications_mod.scan_notifications(env)
     result.items.extend(items)
     result.followups.extend(followups)
 

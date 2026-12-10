@@ -572,6 +572,10 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
             report.applied.extend(
                 apply_mod.apply_personalization(records["settings:personalization"], env=env)
             )
+        if "settings:notifications" in records:
+            report.applied.extend(
+                apply_mod.apply_notifications(records["settings:notifications"], env=env)
+            )
         if "settings:wallpaper" in records:
             report.applied.extend(
                 apply_mod.apply_wallpaper(

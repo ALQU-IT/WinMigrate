@@ -970,6 +970,60 @@ def apply_personalization(record: dict[str, Any], env=None) -> list[Result]:
     return results
 
 
+def apply_notifications(record: dict[str, Any], env=None) -> list[Result]:
+    """Put back which programs may show notifications, and how.
+
+    Every name and number is checked again here, as on the way out: the record
+    comes from a bundle, and only numbers are written, under app ids that could
+    be key names and global switches that are Windows' own.
+    """
+    from .scan.notifications import (  # noqa: PLC0415
+        GLOBAL_PREFIX,
+        PUSH_KEY,
+        PUSH_VALUES,
+        SETTINGS_KEY,
+        is_number,
+        safe_app_id,
+    )
+
+    if env is None:  # pragma: no cover -- the live path
+        from .platform_win import Environment  # noqa: PLC0415
+
+        env = Environment.live()
+    if not isinstance(record, dict):
+        return []
+    writes: list[tuple[str, str, int]] = []
+    for name, value in (record.get("global") or {}).items():
+        if isinstance(name, str) and name.startswith(GLOBAL_PREFIX) and is_number(value):
+            writes.append((SETTINGS_KEY, name, value))
+    apps = record.get("apps") or {}
+    for app_id, values in (apps.items() if isinstance(apps, dict) else []):
+        if not safe_app_id(app_id) or not isinstance(values, dict):
+            continue
+        for name, value in values.items():
+            if isinstance(name, str) and name and "\\" not in name and is_number(value):
+                writes.append((f"{SETTINGS_KEY}\\{app_id}", name, value))
+    for name, value in (record.get("push") or {}).items():
+        if name in PUSH_VALUES and is_number(value):
+            writes.append((PUSH_KEY, name, value))
+    if not writes:
+        return []
+    written = 0
+    for key, name, value in writes:
+        try:
+            written += int(bool(env.write_registry_dword("HKCU", key, name, value)))
+        except Exception:  # noqa: BLE001 -- one value must not cost the rest
+            log.debug("could not write %s\\%s", key, name, exc_info=True)
+    if not written:
+        return [Result("setting", "Notifications", Outcome.FAILED,
+                       "none of the preferences could be written")]
+    count = len({app for app in apps if safe_app_id(app)}) if isinstance(apps, dict) else 0
+    detail = f"{written} value(s) for {count} app(s)" if count else f"{written} value(s)"
+    if written < len(writes):
+        detail += f"; {len(writes) - written} could not be written"
+    return [Result("setting", "Notifications", Outcome.APPLIED, detail)]
+
+
 def _write_setting(env, setting, values: dict[str, Any]) -> Result:
     r"""Write one setting's values, refusing anything the table did not ask for.
 
