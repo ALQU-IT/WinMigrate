@@ -119,7 +119,12 @@ can refer back to a preview.
 * `guided` — the tool prepares the step and the **user completes it**: signing
   in to a sync provider, activating a licence, importing a password CSV.
 * `manual` — reported only; Windows resists programmatic transfer (file
-  associations are the standing example).
+  associations are the standing example: the `settings:file_associations`
+  record holds `associations` (file type → ProgId), `protocols` (http, https,
+  mailto → ProgId), `programs` (ProgId → the name the program is registered
+  under in Default apps) and `browser`; the restore compares them with the new
+  machine and links to each program's page in Settings, never writing
+  `UserChoice`).
 
 ### Digests
 

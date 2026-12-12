@@ -113,7 +113,9 @@ winmigrate/
     shell.py         the taskbar, desktop icon positions and the Start menu
     startup.py       the Startup folder and the per-user Run key
     appdata.py       the named AppData locations (mail, templates, Quick Access)
-    associations.py  which program opens which file (reported, never set)
+    associations.py  which program opens which file, and the default browser
+                     (recorded, never set: defaults.py compares on the new PC
+                     and opens each program's page in Default apps)
     tasks.py         scheduled tasks somebody made (reported, never re-created)
     notepad.py       Notepad and Notepad++ sessions, unsaved tabs included
     displays.py      monitor arrangements (reported; replaying them risks a

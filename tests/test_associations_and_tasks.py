@@ -61,21 +61,26 @@ def test_a_guided_strategy_is_what_says_the_tool_is_handing_off(tmp_path: Path):
     assert item.restore.strategy is RestoreStrategy.GUIDED
 
 
-def test_the_hundreds_of_types_nobody_opens_by_hand_are_left_out(tmp_path: Path):
-    """A profile accumulates hundreds of these, most for file types Windows only
-    talks to itself about. A list of hundreds is a list nobody reads."""
+def test_every_choice_is_recorded_but_only_everyday_ones_are_named(tmp_path: Path):
+    """A profile accumulates hundreds of these, and a list of hundreds is a list
+    nobody reads -- but the new machine compares, and a choice that is already
+    the same there costs nothing. So all are recorded and few are written out."""
     registry = {
         **choice(".pdf", "AcroExch.Document.DC"),
-        **choice(".dwfx", "Windows.XPSReachViewer"),
+        **choice(".dwfx", "XPSViewer.Document"),
         **choice(".jpg", "AppX43hnxtbyyps62jhe9sqpdzxn1790zetc"),
     }
     env = Environment.fixture(tmp_path, registry)
 
-    (item,), _ = associations.scan_associations(env)
+    (item,), (followup,) = associations.scan_associations(env)
 
-    # An everyday type, yes; an obscure one, no; and "whatever Windows ships"
-    # says nothing worth repeating back.
-    assert list(item.record["associations"]) == [".pdf"]
+    # "Whatever Windows ships" says nothing worth repeating back.
+    assert item.record["associations"] == {
+        ".dwfx": "XPSViewer.Document", ".pdf": "AcroExch.Document.DC",
+    }
+    assert ".pdf opens with AcroExch.Document.DC" in followup.steps
+    assert not any(".dwfx" in step for step in followup.steps)
+    assert any("1 less common type" in step for step in followup.steps)
 
 
 def test_a_profile_that_has_chosen_nothing_produces_nothing(tmp_path: Path):

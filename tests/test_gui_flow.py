@@ -2931,3 +2931,54 @@ def test_an_error_while_handling_one_event_does_not_stop_the_window(monkeypatch)
     wizard._drain_events()
 
     assert scheduled == [wizard._drain_events]
+
+
+# --- default apps ------------------------------------------------------------
+def test_the_last_page_offers_a_settings_page_per_program_for_default_apps(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    """Edge became the default browser and PDFs open in Edge: Windows will not
+    let a program change that, so the page offers the one click to each
+    program's own page in Default apps -- and only for what differs."""
+    from winmigrate import defaults as defaults_mod
+    from winmigrate.platform_win import Environment
+
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    caps = r"Software\Clients\StartMenuInternet\Brave\Capabilities"
+    new = Environment.fixture(tmp_path / "new", {
+        r"HKLM\Software\RegisteredApplications": {"Brave": caps},
+        f"HKLM\\{caps}\\URLAssociations": {"http": "BraveHTML", "https": "BraveHTML"},
+        f"HKLM\\{caps}\\FileAssociations": {".pdf": "BraveFile"},
+    })
+    wizard.restore_report.settings_env = new
+    wizard.restore_report.manifest = {"items": [{
+        "id": "settings:file_associations",
+        "record": {
+            "associations": {".pdf": "BraveFile", ".png": "IrfanView.png"},
+            "protocols": {"http": "BraveHTML", "https": "BraveHTML"},
+            "programs": {"BraveHTML": "Brave", "BraveFile": "Brave",
+                         "IrfanView.png": "IrfanView"},
+        },
+    }]}
+
+    wizard._show(Step.RESTORE_DONE)
+
+    assert wizard.defaults_frame._packed
+    label = wizard.defaults_label.cget("text")
+    assert "4 of your old choices" in label and "IrfanView" in label
+    (button,) = wizard.default_app_buttons
+    assert button.cget("text") == "Make Brave the default for web links, .pdf…"
+
+    opened: list = []
+    monkeypatch.setattr(defaults_mod, "open_settings", lambda link, env: opened.append(link))
+    button._kw["command"]()
+    assert opened == ["ms-settings:defaultapps?registeredAppMachine=Brave"]
+
+    # Coming back after setting them: the buttons are rebuilt, not stacked.
+    wizard._show(Step.RESTORE_DONE)
+    assert len(wizard.default_app_buttons) == 1
+
+    # Nothing recorded, nothing shown.
+    wizard.restore_report.manifest = {"items": []}
+    wizard._show(Step.RESTORE_DONE)
+    assert not wizard.defaults_frame._packed and wizard.default_app_buttons == []

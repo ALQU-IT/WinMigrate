@@ -832,7 +832,24 @@ def cmd_restore(args: argparse.Namespace, console: Console) -> int:
     with console.status("[cyan]restoring…"):
         restore_report = restore_mod.restore(options)
     report.render_restore_report(restore_report, console, dry_run=args.dry_run)
+    _say_default_apps(restore_report, console)
     return 0 if restore_report.ok else 3
+
+
+def _say_default_apps(restore_report, console: Console) -> None:
+    """Which default apps differ, and the Settings page that sets each."""
+    from . import defaults as defaults_mod
+
+    try:
+        result = defaults_mod.plan_for_report(restore_report)
+    except Exception:  # noqa: BLE001 -- a report must not fail the restore
+        log.exception("could not compare default apps")
+        return
+    lines = defaults_mod.describe(result) if result is not None else []
+    if lines:
+        console.print("\n[bold]Default apps[/bold]")
+        for line in lines:
+            console.print(line, markup=False, highlight=False)
 
 
 def cmd_presets(args: argparse.Namespace, console: Console) -> int:

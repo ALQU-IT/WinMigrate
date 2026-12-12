@@ -14,6 +14,11 @@ stop -- silently making itself your default browser. So the list is the
 deliverable: what was set, in the user's own words, so they can set it again
 in a few clicks instead of discovering it a file at a time.
 
+What it can do, and does, is the next best thing: on the new machine it
+compares the two, and for each program that should be the default for
+something it opens *that program's* page in Settings > Default apps (see
+:mod:`winmigrate.defaults`), where the person presses the button themselves.
+
 Scheduled tasks are here for the same reason and are handled the same way: see
 :mod:`winmigrate.scan.tasks`.
 """
@@ -32,7 +37,7 @@ from ..models import (
     RestoreStrategy,
     Severity,
 )
-from ..platform_win import HKCU, Environment
+from ..platform_win import HKCU, HKLM, Environment
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +45,8 @@ FILE_EXTS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"
 
 #: The ones worth naming on a report somebody reads. A profile accumulates
 #: hundreds of these, most of them for file types nobody opens by hand, and a
-#: list of hundreds is a list nobody reads.
+#: list of hundreds is a list nobody reads -- so every choice is recorded, for
+#: the new machine to compare against, and only these are named in writing.
 EVERYDAY_TYPES: tuple[str, ...] = (
     ".pdf", ".htm", ".html", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
     ".txt", ".rtf", ".csv", ".odt", ".ods",
@@ -49,22 +55,52 @@ EVERYDAY_TYPES: tuple[str, ...] = (
     ".zip", ".7z", ".rar", ".iso", ".eml", ".msg", ".epub",
 )
 
+#: Links rather than files: the default browser is whatever opens http.
+URL_ASSOCIATIONS_KEY = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations"
+PROTOCOLS: tuple[str, ...] = ("http", "https", "mailto")
+
+#: Where a program announces itself to Default apps, in either hive: a value
+#: per program, naming its Capabilities key.
+REGISTERED_KEY = r"Software\RegisteredApplications"
+
 #: ProgIds that mean "whatever Windows ships", so saying them back adds nothing.
-_UNINTERESTING = ("AppX", "Applications\\")
+_UNINTERESTING = ("AppX",)
 
 
 def scan_associations(env: Environment):
     """Return the file-association report and the follow-up that acts on it."""
     chosen = user_choices(env)
-    if not chosen:
+    protocols = protocol_choices(env)
+    if not chosen and not protocols:
         return [], []
+    record: dict = {"associations": chosen}
+    if protocols:
+        record["protocols"] = protocols
+    # Which program each choice belongs to, by the name Default apps knows it
+    # by. A ProgId can differ between two installs of the same program (a
+    # per-user Brave adds a suffix), the program's name does not -- so this is
+    # what the new machine matches on when the ProgId alone does not.
+    index = registered_index(env)
+    programs: dict[str, str] = {}
+    for kind, choices in (("file", chosen), ("url", protocols)):
+        for kind_name, prog_id in choices.items():
+            found = index.get((kind_name.lower(), prog_id.lower())) or index.get(
+                ("", prog_id.lower())
+            )
+            if found:
+                programs[prog_id] = found[0]
+    if programs:
+        record["programs"] = programs
+    browser = protocols.get("http")
+    if browser:
+        record["browser"] = {"prog_id": browser, "app": programs.get(browser, "")}
 
     item = Item(
         id="settings:file_associations",
         category=Category.FILE_ASSOCIATIONS,
         kind=Kind.REPORT,
         title=f"Which program opens which file ({len(chosen)})",
-        record={"associations": chosen},
+        record=record,
         record_public=True,
         restore=RestoreSpec(
             target="Settings > Apps > Default apps",
@@ -80,17 +116,61 @@ def scan_associations(env: Environment):
             )
         ],
     )
-    return [item], [_followup(chosen)]
+    return [item], [_followup(chosen, record.get("browser"))]
+
+
+def protocol_choices(env: Environment) -> dict[str, str]:
+    """What opens web links and e-mail links: the default browser and mail app."""
+    chosen: dict[str, str] = {}
+    for protocol in PROTOCOLS:
+        value = env.read_registry_value(
+            HKCU, f"{URL_ASSOCIATIONS_KEY}\\{protocol}\\UserChoice", "ProgId"
+        )
+        if isinstance(value, str) and value.strip():
+            chosen[protocol] = value.strip()
+    return chosen
+
+
+def registered_index(env: Environment) -> dict[tuple[str, str], tuple[str, str]]:
+    """Every registered program's claims, as ``(type, prog_id) -> (name, hive)``.
+
+    The name is the one Default apps knows a program by -- "Brave", "Google
+    Chrome", "Firefox-308046B0AF4A39CB" -- and the hive says whether it was
+    installed for this user or for the machine, which is what Settings' link
+    asks for. Types and ProgIds are lower-cased; ``("", prog_id)`` holds the
+    first program to claim a ProgId for anything, for a type it never listed.
+    The user's own registrations are read first and win.
+    """
+    index: dict[tuple[str, str], tuple[str, str]] = {}
+    for hive in (HKCU, HKLM):
+        apps = env.read_registry_key(hive, REGISTERED_KEY) or {}
+        for name, capabilities in sorted(apps.items()):
+            if not isinstance(name, str) or not isinstance(capabilities, str):
+                continue
+            if not name.strip() or not capabilities.strip():
+                continue
+            for part in ("FileAssociations", "URLAssociations"):
+                claims = env.read_registry_key(hive, f"{capabilities.strip()}\\{part}") or {}
+                for kind_name, prog_id in claims.items():
+                    if not isinstance(prog_id, str) or not prog_id.strip():
+                        continue
+                    key = prog_id.strip().lower()
+                    index.setdefault((str(kind_name).lower(), key), (name, hive))
+                    index.setdefault(("", key), (name, hive))
+    return index
 
 
 def user_choices(env: Environment) -> dict[str, str]:
-    """The file types this user has actually chosen a program for.
+    """Every file type this user has chosen a program for.
 
-    Only the everyday ones, and only where a choice was made: a profile holds
-    hundreds of these and almost all of them are Windows talking to itself.
+    All of them, not only the everyday ones: the new machine compares, and a
+    choice that is already the same there costs nothing. Store apps are left
+    out -- those ProgIds are Windows' own (Photos, Media Player) and say
+    nothing worth carrying across.
     """
     chosen: dict[str, str] = {}
-    for suffix in EVERYDAY_TYPES:
+    suffixes = [name for name in env.registry_subkeys(HKCU, FILE_EXTS_KEY) if name.startswith(".")]
+    for suffix in sorted(set(suffixes) | set(EVERYDAY_TYPES)):
         value = env.read_registry_value(
             HKCU, f"{FILE_EXTS_KEY}\\{suffix}\\UserChoice", "ProgId"
         )
@@ -98,12 +178,24 @@ def user_choices(env: Environment) -> dict[str, str]:
             continue
         if any(value.startswith(prefix) for prefix in _UNINTERESTING):
             continue
-        chosen[suffix] = value.strip()
+        chosen[suffix.lower()] = value.strip()
     return chosen
 
 
-def _followup(chosen: dict[str, str]) -> Followup:
-    listed = [f"{suffix} opens with {program}" for suffix, program in sorted(chosen.items())]
+def _followup(chosen: dict[str, str], browser: dict | None = None) -> Followup:
+    everyday = {suffix: program for suffix, program in chosen.items() if suffix in EVERYDAY_TYPES}
+    listed = [f"{suffix} opens with {program}" for suffix, program in sorted(everyday.items())]
+    if len(chosen) > len(everyday):
+        listed.append(
+            f"...and {len(chosen) - len(everyday)} less common type(s); WinMigrate's "
+            "last page lists only the ones that differ on the new machine"
+        )
+    if browser and browser.get("app"):
+        listed.insert(
+            0,
+            f"Default browser: {browser['app']} -- the button on WinMigrate's last page "
+            "opens its page in Default apps; press Set default there",
+        )
     return Followup(
         id="settings:file_associations:guided",
         title=f"Set which program opens which file ({len(chosen)})",
@@ -114,8 +206,10 @@ def _followup(chosen: dict[str, str]) -> Followup:
             "so it is a few clicks rather than a discovery, one file at a time."
         ),
         steps=[
-            "Open Settings > Apps > Default apps on the new machine.",
-            "Search for each file type below and pick the program named.",
+            "On WinMigrate's last page, press the button for each program: it "
+            "opens that program's page in Settings > Default apps.",
+            "Or open Settings > Apps > Default apps yourself, search for each "
+            "file type below and pick the program named.",
             *listed,
         ],
         category=Category.FILE_ASSOCIATIONS,

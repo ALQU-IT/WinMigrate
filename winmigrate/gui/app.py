@@ -1077,6 +1077,15 @@ class WinMigrateWizard:
         self.install_again_button = ttk.Button(
             page, text="", command=self._install_from_last_page
         )
+        # Default apps: one button per program that should be the default for
+        # something and is not yet. Rebuilt on every visit, because the install
+        # (and the person, in Settings) changes the answer.
+        self.defaults_frame = ttk.Frame(page, style="Page.TFrame")
+        self.defaults_label = ttk.Label(
+            self.defaults_frame, text="", style="Body.TLabel", justify="left", wraplength=640
+        )
+        self.defaults_label.pack(anchor="w", pady=(0, 4))
+        self.default_app_buttons: list[Any] = []
         self.followup_box, self.followup_holder = self._text_box(page, height=10, wrap="word")
 
     def _page_welcome(self, page: Any) -> None:
@@ -3320,6 +3329,70 @@ class WinMigrateWizard:
             "the rest; the button below lists them all"
         ]
 
+    #: More buttons than this and the rest are reached through Default apps.
+    MAX_DEFAULT_APP_BUTTONS = 6
+
+    def _defaults_plan(self) -> Any:
+        """The old machine's default apps, compared with this one's -- or None."""
+        from .. import defaults as defaults_mod  # noqa: PLC0415
+
+        try:
+            return defaults_mod.plan_for_report(self.restore_report)
+        except Exception:  # noqa: BLE001 -- a report must not take the page down
+            log.exception("could not compare default apps")
+            return None
+
+    def _render_default_apps(self) -> None:
+        """The buttons that open each program's page in Default apps."""
+        for button in self.default_app_buttons:
+            button.destroy()
+        self.default_app_buttons = []
+        result = self._defaults_plan()
+        if result is None or not result.pending:
+            self.defaults_frame.pack_forget()
+            return
+        log.info(
+            "default apps: %d differ (%d program(s)), %d already the same, %d need a "
+            "program that is not here", result.pending, len(result.programs),
+            result.already, len(result.missing),
+        )
+        lines = [
+            f"Default apps: {result.pending} of your old choices are not set on this PC "
+            "yet. Windows only lets you set these yourself, so each button opens that "
+            "program's page in Settings — press “Set default” there, or pick "
+            "each file type, then close Settings."
+        ]
+        if result.missing:
+            names = sorted(set(result.missing.values()))
+            lines.append(
+                f"Not installed here (yet), so not set: {', '.join(names[:5])}"
+                + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+            )
+        self.defaults_label.configure(text=typeset("\n".join(lines)))
+        shown = result.programs[: self.MAX_DEFAULT_APP_BUTTONS]
+        for program in shown:
+            self._add_default_app_button(
+                f"Make {program.name} the default for {program.summary()}…", program.link
+            )
+        if len(result.programs) > len(shown) or not shown:
+            from .. import defaults as defaults_mod  # noqa: PLC0415
+
+            self._add_default_app_button("Open Default apps…", defaults_mod.SETTINGS_PAGE)
+        self.defaults_frame.pack(anchor="w", fill="x", pady=(0, 10), before=self.followup_holder)
+
+    def _add_default_app_button(self, text: str, link: str) -> None:
+        button = self.ttk.Button(
+            self.defaults_frame, text=text, command=lambda: self._open_default_apps(link)
+        )
+        button.pack(anchor="w", pady=(0, 4))
+        self.default_app_buttons.append(button)
+
+    def _open_default_apps(self, link: str) -> None:
+        from .. import defaults as defaults_mod  # noqa: PLC0415
+
+        env = getattr(self.restore_report, "settings_env", None)
+        defaults_mod.open_settings(link, env)
+
     def _open_company_apps(self) -> None:
         artifacts = getattr(self.restore_report, "artifacts", None)
         path = getattr(artifacts, "company_apps", None)
@@ -3407,6 +3480,7 @@ class WinMigrateWizard:
             )
         else:
             self.install_again_button.pack_forget()
+        self._render_default_apps()
 
         self.followup_box.configure(state="normal")
         self.followup_box.delete("1.0", "end")
