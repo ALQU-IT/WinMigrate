@@ -662,9 +662,24 @@ def _restart_explorer(env, runner=process.run, pause=None, starter=process.spawn
 
         pause = time.sleep
 
+    # Which Explorer is the old one, so the new one can be told from it.
+    # "Is explorer.exe running?" was the question before, asked straight after
+    # taskkill -- which returns before the process it killed has gone. The
+    # dying Explorer answered yes, nothing was started, and the desktop then
+    # vanished for good: what happened after the install on a real migration.
+    before = _explorer_pids(runner)
     runner(["taskkill", "/f", "/im", "explorer.exe"], timeout=30)
+    for _wait in range(EXPLORER_EXIT_POLLS):
+        if not (_explorer_pids(runner) & before):
+            break
+        pause(EXPLORER_EXIT_SECONDS)
+    else:
+        # It would not stop. The desktop is still there, just not refreshed.
+        log.warning("Explorer did not stop when asked to; not restarting it")
+        return Result("layout", "Explorer", Outcome.SKIPPED,
+                      "it would not stop, so the taskbar shows after signing out and in")
     for attempt in range(EXPLORER_ATTEMPTS):
-        if _explorer_is_running(runner):
+        if _explorer_pids(runner) - before:
             return Result("layout", "Explorer", Outcome.APPLIED,
                           "restarted, so the taskbar shows")
         # Windows brings it back by itself in most configurations. Starting it
@@ -677,7 +692,7 @@ def _restart_explorer(env, runner=process.run, pause=None, starter=process.spawn
         # ever stop reading. See process.spawn.
         starter(["explorer.exe"])
         pause(EXPLORER_WAIT_SECONDS)
-        if attempt == EXPLORER_ATTEMPTS - 1 and _explorer_is_running(runner):
+        if attempt == EXPLORER_ATTEMPTS - 1 and _explorer_pids(runner) - before:
             return Result("layout", "Explorer", Outcome.APPLIED,
                           "restarted, so the taskbar shows")
     log.warning("the desktop did not come back after restarting Explorer")
@@ -688,12 +703,27 @@ def _restart_explorer(env, runner=process.run, pause=None, starter=process.spawn
     )
 
 
-def _explorer_is_running(runner) -> bool:
-    """Is there a desktop? Asked of Windows, not assumed from an exit code."""
+#: How long to wait for the killed Explorer to be gone: polls, and the gap.
+EXPLORER_EXIT_POLLS = 20
+EXPLORER_EXIT_SECONDS = 0.25
+
+
+def _explorer_pids(runner) -> set[int]:
+    """The process ids of every Explorer running. Asked of Windows, as CSV.
+
+    CSV because its first two fields are the image name and the id in every
+    language; the rest of tasklist's output is translated, and the "nothing
+    found" line is a sentence in whatever language Windows speaks.
+    """
+    import re  # noqa: PLC0415
+
     result = runner(
-        ["tasklist", "/fi", "imagename eq explorer.exe", "/nh"], timeout=30
+        ["tasklist", "/fi", "imagename eq explorer.exe", "/fo", "csv", "/nh"], timeout=30
     )
-    return "explorer.exe" in (result.stdout or "").lower()
+    return {
+        int(pid)
+        for pid in re.findall(r'"explorer\.exe","(\d+)"', result.stdout or "", re.IGNORECASE)
+    }
 
 
 # --- what starts when you log in -------------------------------------------

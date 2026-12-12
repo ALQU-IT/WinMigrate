@@ -206,30 +206,57 @@ class FakeWindows:
     program meant to outlive this one is spawned rather than run -- which is
     the difference between a restore that finishes and one that hangs for ever
     reading a pipe the shell is holding open.
+
+    ``lingers`` is how many times the killed Explorer is still listed after
+    taskkill has returned, as on a real machine: taskkill does not wait for the
+    process it killed to be gone.
     """
 
-    def __init__(self, comes_back_after: int | None = 1):
+    def __init__(self, comes_back_after: int | None = 1, lingers: int = 0,
+                 back_by_itself: bool = False):
         self.comes_back_after = comes_back_after
+        self.lingers = lingers
+        self.back_by_itself = back_by_itself
         self.calls: list[list[str]] = []
         self.starts = 0
-        self.running = True
+        self.pids = {1234}
+        self.dying: set[int] = set()
+        self.next_pid = 5000
+
+    @property
+    def running(self) -> bool:
+        return bool(self.pids)
 
     def __call__(self, argv, timeout=None):
         from winmigrate.util.process import CommandResult
 
         self.calls.append(list(argv))
         if argv[0] == "taskkill":
-            self.running = False
+            self.dying, self.pids = set(self.pids), set()
         if argv[0] == "tasklist":
-            out = "explorer.exe   1234 Console   1   50,000 K" if self.running else ""
+            listed = self.pids | self.dying
+            if self.dying:
+                if self.lingers > 0:
+                    self.lingers -= 1
+                else:
+                    self.dying = set()
+                    if self.back_by_itself:
+                        self.pids.add(self._new_pid())
+            out = "\r\n".join(
+                f'"explorer.exe","{pid}","Console","1","50.000 K"' for pid in sorted(listed)
+            ) or "INFO: Es werden keine Aufgaben mit den angegebenen Kriterien ausgeführt."
             return CommandResult(command=list(argv), returncode=0, stdout=out)
         return CommandResult(command=list(argv), returncode=0, stdout="")
+
+    def _new_pid(self) -> int:
+        self.next_pid += 1
+        return self.next_pid
 
     def start(self, argv):
         self.calls.append(list(argv))
         self.starts += 1
         if self.comes_back_after is not None and self.starts >= self.comes_back_after:
-            self.running = True
+            self.pids.add(self._new_pid())
         return None
 
 
@@ -276,25 +303,42 @@ def test_a_desktop_that_will_not_come_back_is_reported_as_the_failure_it_is(
 
 def test_a_desktop_already_back_on_its_own_is_not_started_twice(tmp_path: Path):
     """Windows brings it back by itself in most configurations."""
-    windows = FakeWindows()
-    windows.running = True
+    windows = FakeWindows(back_by_itself=True)
 
-    def already_back(argv, timeout=None):
-        from winmigrate.util.process import CommandResult
-
-        windows.calls.append(list(argv))
-        if argv[0] == "tasklist":
-            return CommandResult(command=list(argv), returncode=0, stdout="explorer.exe 1")
-        return CommandResult(command=list(argv), returncode=0, stdout="")
-
-    started: list = []
     result = apply_mod._restart_explorer(
-        live_env(tmp_path), already_back, pause=lambda _s: None,
-        starter=lambda argv: started.append(argv),
+        live_env(tmp_path), windows, pause=lambda _s: None, starter=windows.start
     )
 
     assert result.outcome is Outcome.APPLIED
-    assert started == []
+    assert windows.starts == 0
+
+
+def test_the_explorer_still_dying_after_taskkill_is_not_mistaken_for_a_new_one(
+    tmp_path: Path,
+):
+    """taskkill returns before the process it killed is gone. Asked straight
+    away, "is Explorer running?" was answered by the dying one; nothing was
+    started, and the desktop vanished for good at the end of a migration."""
+    windows = FakeWindows(comes_back_after=1, lingers=3)
+
+    result = apply_mod._restart_explorer(
+        live_env(tmp_path), windows, pause=lambda _s: None, starter=windows.start
+    )
+
+    assert result.outcome is Outcome.APPLIED
+    assert windows.starts == 1
+    assert windows.pids and 1234 not in windows.pids
+
+
+def test_an_explorer_that_will_not_stop_is_left_running(tmp_path: Path):
+    windows = FakeWindows(lingers=10_000)
+
+    result = apply_mod._restart_explorer(
+        live_env(tmp_path), windows, pause=lambda _s: None, starter=windows.start
+    )
+
+    assert result.outcome is Outcome.SKIPPED and "sign" in result.detail
+    assert windows.starts == 0
 
 
 def test_the_pins_are_not_written_when_their_shortcuts_are_somewhere_else(tmp_path: Path):
