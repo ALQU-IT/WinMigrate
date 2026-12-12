@@ -189,6 +189,19 @@ def home_profile() -> Path:
     return Path.home()
 
 
+def _file_key(path: Path) -> tuple | None:
+    """Which file this is, for remembering what was found out about it.
+
+    The path with its size and time of last change, so that a file replaced
+    under the same name -- a fresh copy over a damaged one -- is checked anew.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (str(path), stat.st_size, stat.st_mtime_ns)
+
+
 def typeset(text: str) -> str:
     """Text written for a console, made fit for the window.
 
@@ -217,6 +230,11 @@ class WinMigrateWizard:
         self.tk = tk
         self.ttk = ttk
         self.root = root
+        # Tk prints an error in a button's handler to stderr, and the windowed
+        # build has none: the click did nothing, and nothing said why.
+        root.report_callback_exception = lambda kind, value, trace: log.error(
+            "a window action failed", exc_info=(kind, value, trace)
+        )
         self.options = options
 
         self.data = WizardData(profile_root=options.get("profile_root") or str(home_profile()))
@@ -227,6 +245,10 @@ class WinMigrateWizard:
         self.credential_entries: list | None = None
         self.credential_backup: Path | None = None
         self.install_lines: list[str] = []
+        #: What checking each backup file against its sidecar found, by file,
+        #: and which checks are still running. See _describe_bundle.
+        self._integrity: dict[tuple, tuple[bool, str | None]] = {}
+        self._integrity_running: set[tuple] = set()
         #: (package id, name shown) for the software page, and the restore the
         #: ticks on it belong to.
         self._software_packages: list[tuple[str, str]] = []
@@ -2424,12 +2446,38 @@ class WinMigrateWizard:
             items = sidecar.get("items")
             if isinstance(items, list):
                 parts.append(f"{len(items)} item(s)")
-        checked, error = restore_mod.verify_sidecar(Path(path))
-        if error:
-            parts.append(f"⚠ {error} — do not trust this file")
-        elif checked:
-            parts.append("arrived intact")
+        # Reading every byte of the file to check it against its sidecar is
+        # minutes for a backup of any size on a network share -- and this ran
+        # on the thread that draws the window, every time the page was shown.
+        # After a mistyped password the page comes back, the check ran again,
+        # and the window stopped responding until it finished: Windows offered
+        # to close it, which is what a crash looks like. It runs beside the
+        # window now, once per file, and the page fills in when it is done.
+        key = _file_key(Path(path))
+        verdict = self._integrity.get(key) if key is not None else None
+        if verdict is None:
+            parts.append("checking that it arrived intact\u2026")
+            if key is not None and key not in self._integrity_running:
+                self._integrity_running.add(key)
+                threading.Thread(
+                    target=self._check_bundle_worker, args=(Path(path), key), daemon=True
+                ).start()
+        else:
+            checked, error = verdict
+            if error:
+                parts.append(f"⚠ {error} — do not trust this file")
+            elif checked:
+                parts.append("arrived intact")
         self.bundle_summary.configure(text=" · ".join(parts))
+
+    def _check_bundle_worker(self, path: Path, key: tuple) -> None:
+        from .. import restore as restore_mod  # noqa: PLC0415
+
+        try:
+            verdict = restore_mod.verify_sidecar(path)
+        except Exception as exc:  # noqa: BLE001 -- a message on the page, not a crash
+            verdict = (False, f"could not be checked: {exc}")
+        self.events.put(("bundle-checked", (key, verdict)))
 
     def _start_open(self) -> None:
         threading.Thread(
@@ -3548,7 +3596,14 @@ class WinMigrateWizard:
         try:
             while True:
                 kind, payload = self.events.get_nowait()
-                self._handle(kind, payload)
+                try:
+                    self._handle(kind, payload)
+                except Exception:  # noqa: BLE001 -- see below
+                    # Raised out of here, an error also stopped this loop from
+                    # being scheduled again: the window kept drawing and never
+                    # moved on, with nothing in the log to say why. One event
+                    # handled badly is logged and the window carries on.
+                    log.exception("handling %r failed", kind)
         except queue.Empty:
             pass
         self.root.after(80, self._drain_events)
@@ -3556,6 +3611,16 @@ class WinMigrateWizard:
     def _handle(self, kind: str, payload: Any) -> None:
         from tkinter import messagebox  # noqa: PLC0415
 
+        if kind == "bundle-checked":
+            key, verdict = payload
+            self._integrity_running.discard(key)
+            self._integrity[key] = verdict
+            log.info("integrity check of %s: %s", key[0], verdict[1] or (
+                "matches its sidecar" if verdict[0] else "no sidecar to check against"))
+            # Only if that file is still the one on the page.
+            if self.step is Step.SOURCE and _file_key(Path(self.bundle_var.get().strip())) == key:
+                self._describe_bundle()
+            return
         if kind == "status":
             if self.step is Step.SCANNING:
                 self.scan_status.configure(text=str(payload))

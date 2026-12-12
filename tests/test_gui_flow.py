@@ -307,8 +307,10 @@ def test_a_real_backup_is_described_before_the_passphrase_is_asked_for(
     wizard._show(Step.SOURCE)
     wizard.bundle_var.set(str(bundle))
     wizard._describe_bundle()
+    assert pump(wizard, until=("bundle-checked",)) == "bundle-checked"
     summary = wizard.bundle_summary.cget("text")
-    assert "Made" in summary and "item(s)" in summary and "intact" in summary
+    assert "Made" in summary and "item(s)" in summary
+    assert summary.endswith("arrived intact")
 
 
 def test_a_path_that_is_not_there_blocks_the_button_with_a_reason(
@@ -2872,3 +2874,60 @@ def test_after_the_install_the_taskbar_is_set_again_from_what_was_kept(
     assert repinned == [stash]
     rows = [r for r in wizard.restore_report.applied if r.name == "your taskbar"]
     assert [r.detail for r in rows] == ["set again after the install"]
+
+
+# --- a wrong password, then back to the page --------------------------------
+def test_checking_the_file_does_not_freeze_the_window_and_is_done_once(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    """The check reads every byte of the backup: minutes for 6.7 GB on a share.
+    It ran on the window's own thread every time the page was shown, so after
+    a mistyped password the window stopped responding -- and looked crashed."""
+    import threading
+
+    from winmigrate import restore as restore_mod
+
+    checks: list[str] = []
+    real = restore_mod.verify_sidecar
+
+    def counted(path):
+        checks.append(threading.current_thread().name)
+        return real(path)
+
+    monkeypatch.setattr(restore_mod, "verify_sidecar", counted)
+    wizard, _ = open_window(monkeypatch)
+    wizard.mode_var.set(Mode.RESTORE.value)
+    wizard.bundle_var.set(str(bundle))
+    wizard._show(Step.SOURCE)
+
+    assert "checking that it arrived intact" in wizard.bundle_summary.cget("text")
+    assert pump(wizard, until=("bundle-checked",)) == "bundle-checked"
+    assert "arrived intact" in wizard.bundle_summary.cget("text")
+    assert "checking" not in wizard.bundle_summary.cget("text")
+    assert checks and checks[0] != threading.main_thread().name
+
+    # A wrong password brings the page back. The file has not changed, so it
+    # is not read again.
+    wizard.bundle_passphrase.insert(0, "wrong")
+    wizard._show(Step.OPENING)
+    assert pump(wizard) == "open-failed"
+    assert wizard.step is Step.SOURCE
+    assert "arrived intact" in wizard.bundle_summary.cget("text")
+    assert len(checks) == 1
+
+
+def test_an_error_while_handling_one_event_does_not_stop_the_window(monkeypatch):
+    """Raised out of the event loop, it also stopped the loop being scheduled
+    again: the window went on drawing and never moved on, silently."""
+    wizard, _ = open_window(monkeypatch)
+    scheduled: list = []
+    monkeypatch.setattr(wizard.root, "after", lambda ms, fn: scheduled.append(fn), raising=False)
+
+    def boom(kind, payload):
+        raise RuntimeError("broken handler")
+
+    monkeypatch.setattr(wizard, "_handle", boom)
+    wizard.events.put(("status", "x"))
+    wizard._drain_events()
+
+    assert scheduled == [wizard._drain_events]
