@@ -115,7 +115,9 @@ winmigrate/
     appdata.py       the named AppData locations (mail, templates, Quick Access)
     associations.py  which program opens which file, and the default browser
                      (recorded, never set: defaults.py compares on the new PC
-                     and opens each program's page in Default apps)
+                     and opens each program's page in Default apps; on
+                     request, hands Windows' own default-apps policy a list
+                     that removes itself after the next sign-in)
     tasks.py         scheduled tasks somebody made (reported, never re-created)
     notepad.py       Notepad and Notepad++ sessions, unsaved tabs included
     displays.py      monitor arrangements (reported; replaying them risks a

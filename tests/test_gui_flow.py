@@ -2982,3 +2982,55 @@ def test_the_last_page_offers_a_settings_page_per_program_for_default_apps(
     wizard.restore_report.manifest = {"items": []}
     wizard._show(Step.RESTORE_DONE)
     assert not wizard.defaults_frame._packed and wizard.default_app_buttons == []
+
+
+def test_letting_windows_set_the_default_apps_is_asked_for_and_needs_admin(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    from winmigrate import defaults as defaults_mod
+    from winmigrate.gui import elevate
+    from winmigrate.platform_win import Environment
+
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    caps = r"Software\Clients\StartMenuInternet\Brave\Capabilities"
+    wizard.restore_report.settings_env = Environment.fixture(tmp_path / "new", {
+        r"HKLM\Software\RegisteredApplications": {"Brave": caps},
+        f"HKLM\\{caps}\\URLAssociations": {"http": "BraveHTML", "https": "BraveHTML"},
+        f"HKLM\\{caps}\\FileAssociations": {".pdf": "BraveFile"},
+    })
+    wizard.restore_report.manifest = {"items": [{
+        "id": "settings:file_associations",
+        "record": {
+            "associations": {".pdf": "BraveFile"},
+            "protocols": {"http": "BraveHTML", "https": "BraveHTML"},
+        },
+    }]}
+    taken: list = []
+    monkeypatch.setattr(
+        defaults_mod, "take_over",
+        lambda result, env: taken.append(result) or defaults_mod.TakeOver(True, "set at next sign-in", 3),
+    )
+
+    wizard._show(Step.RESTORE_DONE)
+    button = wizard.defaults_take_over_button
+    assert button._packed
+    assert button.cget("text") == "Or let Windows set all 3 for me at the next sign-in…"
+
+    # Not elevated: says so, changes nothing.
+    monkeypatch.setattr(elevate, "is_elevated", lambda: False)
+    wizard._take_over_defaults()
+    assert "administrator" in wizard.defaults_result.cget("text") and taken == []
+
+    # Elevated but the person says no: nothing.
+    import tkinter.messagebox as messagebox
+
+    monkeypatch.setattr(elevate, "is_elevated", lambda: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: False)
+    wizard._take_over_defaults()
+    assert taken == []
+
+    # Yes: Windows is handed the list, and the button is spent.
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
+    wizard._take_over_defaults()
+    assert len(taken) == 1 and "set at next sign-in" in wizard.defaults_result.cget("text")
+    assert button.cget("state") == "disabled"

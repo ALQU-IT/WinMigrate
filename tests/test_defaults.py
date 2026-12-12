@@ -253,3 +253,134 @@ def test_the_command_line_names_each_page_to_open(tmp_path: Path):
     assert "Default apps" in text
     assert "start ms-settings:defaultapps?registeredAppMachine=Brave" in text
     assert "registeredAppUser=IrfanView" in text
+
+
+# --- all at once, when asked: Windows' own default-apps policy ---------------
+from winmigrate.util.process import CommandResult  # noqa: E402
+
+
+class Commands:
+    def __init__(self, fail: str | None = None):
+        self.ran: list[list[str]] = []
+        self.fail = fail
+
+    def __call__(self, command, timeout=None):
+        self.ran.append(command)
+        failing = (
+            (self.fail == "schtasks" and command[:2] == ["schtasks", "/create"])
+            or (self.fail == "reg" and command[:2] == ["reg", "add"])
+        )
+        code = 1 if failing else 0
+        return CommandResult(command, code, stderr="Access is denied." if code else "")
+
+
+def edge_machine(tmp_path: Path, extra: dict | None = None) -> Environment:
+    return Environment.fixture(tmp_path / "new", merge(
+        BRAVE, IRFAN, EDGE,
+        url_choice("http", "MSEdgeHTM"), url_choice("https", "MSEdgeHTM"),
+        file_choice(".pdf", "MSEdgePDF"), extra or {},
+    ))
+
+
+def test_the_policy_list_names_each_programs_own_progid_on_this_machine(tmp_path: Path):
+    result = defaults.plan(old_record(tmp_path), edge_machine(tmp_path))
+
+    xml = defaults.policy_xml(result)
+
+    assert '<Association Identifier="http" ProgId="BraveHTML" ApplicationName="Brave" />' in xml
+    assert '<Association Identifier=".pdf" ProgId="BraveFile" ApplicationName="Brave" />' in xml
+    assert '<Association Identifier=".webp" ProgId="IrfanView.webp" ApplicationName="IrfanView" />' in xml
+    assert defaults.settable(result) == 5
+    import xml.etree.ElementTree as ET
+    assert len(ET.fromstring(xml)) == 5
+
+
+def test_a_type_the_program_never_registered_is_left_to_its_settings_page(tmp_path: Path):
+    """Found by the old program's name, but this install claims no .png: Windows
+    would ignore a list entry it cannot honour, so there is none."""
+    record = {"associations": {".png": "Old.png"}, "programs": {"Old.png": "IrfanView"}}
+    new = Environment.fixture(tmp_path, registered(
+        "HKCU", "IrfanView", r"Software\IrfanView\Capabilities", files={".jpg": "IrfanView.jpg"},
+    ))
+
+    result = defaults.plan(record, new)
+
+    assert [p.name for p in result.programs] == ["IrfanView"]
+    assert defaults.settable(result) == 0
+    outcome = defaults.take_over(result, new, runner=Commands())
+    assert not outcome.ok
+
+
+def test_taking_over_writes_the_list_arranges_the_cleanup_then_sets_the_policy(tmp_path: Path):
+    result = defaults.plan(old_record(tmp_path), edge_machine(tmp_path))
+    commands = Commands()
+    environ = {"ProgramData": str(tmp_path / "ProgramData")}
+
+    outcome = defaults.take_over(result, edge_machine(tmp_path), runner=commands, environ=environ)
+
+    assert outcome.ok and outcome.count == 5
+    target = tmp_path / "ProgramData" / "WinMigrate" / "default-apps.xml"
+    assert "BraveHTML" in target.read_text(encoding="utf-8")
+    task, policy = commands.ran
+    # The clean-up first: without it the policy would stay and undo every later change.
+    assert task[:2] == ["schtasks", "/create"] and "onlogon" in task and "SYSTEM" in task
+    cleanup = task[task.index("/tr") + 1]
+    assert f"reg delete HKLM\\{defaults.POLICY_KEY} /v {defaults.POLICY_VALUE} /f" in cleanup
+    assert f"schtasks /delete /tn {defaults.CLEANUP_TASK} /f" in cleanup
+    assert task[task.index("/delay") + 1] == defaults.CLEANUP_DELAY
+    assert policy == [
+        "reg", "add", f"HKLM\\{defaults.POLICY_KEY}", "/v", defaults.POLICY_VALUE,
+        "/t", "REG_SZ", "/d", str(target), "/f",
+    ]
+    assert "sign out" in outcome.message.lower()
+
+
+def test_no_cleanup_means_no_policy(tmp_path: Path):
+    result = defaults.plan(old_record(tmp_path), edge_machine(tmp_path))
+    commands = Commands(fail="schtasks")
+
+    outcome = defaults.take_over(
+        result, edge_machine(tmp_path), runner=commands,
+        environ={"ProgramData": str(tmp_path / "pd")},
+    )
+
+    assert not outcome.ok and "nothing was changed" in outcome.message
+    assert all(command[0] != "reg" for command in commands.ran)
+
+
+def test_a_failed_policy_takes_the_cleanup_task_away_again(tmp_path: Path):
+    result = defaults.plan(old_record(tmp_path), edge_machine(tmp_path))
+    commands = Commands(fail="reg")
+
+    outcome = defaults.take_over(
+        result, edge_machine(tmp_path), runner=commands,
+        environ={"ProgramData": str(tmp_path / "pd")},
+    )
+
+    assert not outcome.ok
+    assert commands.ran[-1] == ["schtasks", "/delete", "/tn", defaults.CLEANUP_TASK, "/f"]
+
+
+def test_an_organisations_own_list_is_left_alone(tmp_path: Path):
+    """On a managed PC the policy is the organisation's; replacing it is not ours."""
+    theirs = {f"HKLM\\{defaults.POLICY_KEY}": {defaults.POLICY_VALUE: r"\\corp\gpo\apps.xml"}}
+    env = edge_machine(tmp_path, theirs)
+    result = defaults.plan(old_record(tmp_path), env)
+    commands = Commands()
+
+    outcome = defaults.take_over(result, env, runner=commands, environ={"ProgramData": str(tmp_path / "pd")})
+
+    assert not outcome.ok and "organisation" in outcome.message
+    assert commands.ran == []
+    assert not (tmp_path / "pd").exists()
+
+
+def test_a_list_this_tool_set_before_may_be_replaced(tmp_path: Path):
+    target = tmp_path / "pd" / "WinMigrate" / "default-apps.xml"
+    ours = {f"HKLM\\{defaults.POLICY_KEY}": {defaults.POLICY_VALUE: str(target)}}
+    env = edge_machine(tmp_path, ours)
+    result = defaults.plan(old_record(tmp_path), env)
+
+    outcome = defaults.take_over(result, env, runner=Commands(), environ={"ProgramData": str(tmp_path / "pd")})
+
+    assert outcome.ok

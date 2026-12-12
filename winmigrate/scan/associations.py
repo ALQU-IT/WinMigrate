@@ -131,17 +131,15 @@ def protocol_choices(env: Environment) -> dict[str, str]:
     return chosen
 
 
-def registered_index(env: Environment) -> dict[tuple[str, str], tuple[str, str]]:
-    """Every registered program's claims, as ``(type, prog_id) -> (name, hive)``.
+def registered_claims(env: Environment) -> list[tuple[str, str, str, str]]:
+    """Every registered program's claims, as ``(name, hive, type, prog_id)``.
 
     The name is the one Default apps knows a program by -- "Brave", "Google
     Chrome", "Firefox-308046B0AF4A39CB" -- and the hive says whether it was
     installed for this user or for the machine, which is what Settings' link
-    asks for. Types and ProgIds are lower-cased; ``("", prog_id)`` holds the
-    first program to claim a ProgId for anything, for a type it never listed.
-    The user's own registrations are read first and win.
+    asks for. Types are lower-cased. The user's own registrations come first.
     """
-    index: dict[tuple[str, str], tuple[str, str]] = {}
+    claims_found: list[tuple[str, str, str, str]] = []
     for hive in (HKCU, HKLM):
         apps = env.read_registry_key(hive, REGISTERED_KEY) or {}
         for name, capabilities in sorted(apps.items()):
@@ -152,11 +150,22 @@ def registered_index(env: Environment) -> dict[tuple[str, str], tuple[str, str]]
             for part in ("FileAssociations", "URLAssociations"):
                 claims = env.read_registry_key(hive, f"{capabilities.strip()}\\{part}") or {}
                 for kind_name, prog_id in claims.items():
-                    if not isinstance(prog_id, str) or not prog_id.strip():
-                        continue
-                    key = prog_id.strip().lower()
-                    index.setdefault((str(kind_name).lower(), key), (name, hive))
-                    index.setdefault(("", key), (name, hive))
+                    if isinstance(prog_id, str) and prog_id.strip():
+                        claims_found.append((name, hive, str(kind_name).lower(), prog_id.strip()))
+    return claims_found
+
+
+def registered_index(env: Environment) -> dict[tuple[str, str], tuple[str, str]]:
+    """The claims as ``(type, prog_id) -> (name, hive)``, ProgIds lower-cased.
+
+    ``("", prog_id)`` holds the first program to claim a ProgId for anything,
+    for a type it never listed. The user's own registrations win.
+    """
+    index: dict[tuple[str, str], tuple[str, str]] = {}
+    for name, hive, kind_name, prog_id in registered_claims(env):
+        key = prog_id.lower()
+        index.setdefault((kind_name, key), (name, hive))
+        index.setdefault(("", key), (name, hive))
     return index
 
 

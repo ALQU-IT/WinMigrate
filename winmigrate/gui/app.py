@@ -1086,6 +1086,16 @@ class WinMigrateWizard:
         )
         self.defaults_label.pack(anchor="w", pady=(0, 4))
         self.default_app_buttons: list[Any] = []
+        # Opt-in: Windows' own default-apps policy sets them all at the next
+        # sign-in. Asked for by the person, never assumed.
+        self.defaults_take_over_button = ttk.Button(
+            self.defaults_frame, text="", command=self._take_over_defaults
+        )
+        self.defaults_result = ttk.Label(
+            self.defaults_frame, text="", style="Hint.TLabel", justify="left", wraplength=640
+        )
+        self.defaults_result.pack(anchor="w", side="bottom", pady=(2, 0))
+        self.defaults_plan: Any = None
         self.followup_box, self.followup_holder = self._text_box(page, height=10, wrap="word")
 
     def _page_welcome(self, page: Any) -> None:
@@ -3348,6 +3358,7 @@ class WinMigrateWizard:
             button.destroy()
         self.default_app_buttons = []
         result = self._defaults_plan()
+        self.defaults_plan = result
         if result is None or not result.pending:
             self.defaults_frame.pack_forget()
             return
@@ -3358,8 +3369,7 @@ class WinMigrateWizard:
         )
         lines = [
             f"Default apps: {result.pending} of your old choices are not set on this PC "
-            "yet. Windows only lets you set these yourself, so each button opens that "
-            "program's page in Settings — press “Set default” there, or pick "
+            "yet. Each button opens that program's page in Settings — press “Set default” there, or pick "
             "each file type, then close Settings."
         ]
         if result.missing:
@@ -3378,6 +3388,17 @@ class WinMigrateWizard:
             from .. import defaults as defaults_mod  # noqa: PLC0415
 
             self._add_default_app_button("Open Default apps…", defaults_mod.SETTINGS_PAGE)
+        from .. import defaults as defaults_mod  # noqa: PLC0415
+
+        count = defaults_mod.settable(result)
+        if count:
+            self.defaults_take_over_button.configure(
+                text=f"Or let Windows set {'it' if count == 1 else f'all {count}'} "
+                "for me at the next sign-in…"
+            )
+            self.defaults_take_over_button.pack(anchor="w", pady=(6, 0))
+        else:
+            self.defaults_take_over_button.pack_forget()
         self.defaults_frame.pack(anchor="w", fill="x", pady=(0, 10), before=self.followup_holder)
 
     def _add_default_app_button(self, text: str, link: str) -> None:
@@ -3386,6 +3407,43 @@ class WinMigrateWizard:
         )
         button.pack(anchor="w", pady=(0, 4))
         self.default_app_buttons.append(button)
+
+    def _take_over_defaults(self) -> None:
+        """Windows' own policy sets the defaults at the next sign-in -- if asked."""
+        from tkinter import messagebox  # noqa: PLC0415
+
+        from .. import defaults as defaults_mod  # noqa: PLC0415
+
+        result = self.defaults_plan
+        env = getattr(self.restore_report, "settings_env", None)
+        if result is None or env is None:
+            return
+        count = defaults_mod.settable(result)
+        if not elevate.is_elevated():
+            self.defaults_result.configure(
+                text="This needs administrator rights. Start WinMigrate as administrator "
+                "to use it, or use the buttons above."
+            )
+            return
+        question = (
+            f"Set {count} default app(s) the way they were on the old PC?\n\n"
+            "WinMigrate gives Windows a list of them through Windows' own default-apps "
+            "policy, the one organisations use. Windows applies it the next time you "
+            "sign in, so sign out and back in afterwards.\n\n"
+            "A few minutes after that sign-in the policy removes itself, so you can "
+            "change your default apps normally again. Anyone who signs in to this PC "
+            "before then gets the same defaults."
+        )
+        if not messagebox.askyesno("WinMigrate", question):
+            log.info("default apps policy: declined")
+            return
+        outcome = defaults_mod.take_over(result, env)
+        log.info("default apps policy: %s", outcome.message)
+        self.defaults_result.configure(
+            text=("\u2713 " if outcome.ok else "\u26a0 ") + outcome.message
+        )
+        if outcome.ok:
+            self.defaults_take_over_button.configure(state="disabled")
 
     def _open_default_apps(self, link: str) -> None:
         from .. import defaults as defaults_mod  # noqa: PLC0415
