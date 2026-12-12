@@ -1350,6 +1350,10 @@ class WinMigrateWizard:
         self.password_targets: list = []
         self.password_cloud_accounts: list = []
         self.password_targets_by_key: dict[str, Any] = {}
+        #: Browser key -> when its export page was opened. While a key is here
+        #: the page looks for the file the browser saves, and adds it itself.
+        self.password_watch: dict[str, float] = {}
+        self.password_watch_scheduled = False
         #: Looked up once. Coming back to this page must not re-read every
         #: browser's preferences, and must not lose what has already been added.
         self.password_state_known = False
@@ -1528,12 +1532,79 @@ class WinMigrateWizard:
                 f"another program open its password page. Paste {target.export_page} "
                 "into the address bar, or find Passwords in settings."
             )
+        if opened:
+            self._watch_for_export(key)
+        watching = (
+            " WinMigrate picks the file up by itself as soon as it is saved."
+            if key in self.password_watch else " Then choose the file you saved."
+        )
         status.configure(
             text=where
             + paste
             + " Use 'Export passwords' there — it will ask for Windows Hello — "
-            "then choose the file you saved."
+            "and save the file." + watching
         )
+
+    #: How often to look, and for how long after the browser was opened.
+    PASSWORD_WATCH_MS = 1500
+    PASSWORD_WATCH_SECONDS = 15 * 60
+
+    def _watch_for_export(self, key: str) -> None:
+        """Start looking for the export this browser is about to save.
+
+        Only after the person pressed the button, only for files saved after
+        that moment, and only ones whose header is a password export's. The
+        browser does the export behind its own Windows Hello prompt; this just
+        saves the trip to "Choose the exported file…".
+        """
+        import time  # noqa: PLC0415
+
+        self.password_watch[key] = time.time() - 2  # a coarse file clock
+        log.info("watching for the %s password export", key)
+        if not self.password_watch_scheduled:
+            self.password_watch_scheduled = True
+            self.root.after(self.PASSWORD_WATCH_MS, self._poll_password_exports)
+
+    def _poll_password_exports(self) -> None:
+        import time  # noqa: PLC0415
+
+        from .. import passwords as passwords_mod  # noqa: PLC0415
+
+        self.password_watch_scheduled = False
+        now = time.time()
+        for key, since in list(self.password_watch.items()):
+            if now - since > self.PASSWORD_WATCH_SECONDS or key not in self.password_targets_by_key:
+                del self.password_watch[key]
+        # Only while the page is showing: once the backup is under way, a file
+        # that turns up can no longer be part of it.
+        if not self.password_watch or self.scan_result is None or self.step is not Step.PASSWORDS:
+            self.password_watch.clear()
+            return
+        try:
+            folders = passwords_mod.watch_folders(self._environment(self._config()))
+            taken = {export.csv_path for export in self.data.passwords_added.values()}
+            found = passwords_mod.find_new_export(
+                folders, min(self.password_watch.values()), ignore=taken
+            )
+        except Exception:  # noqa: BLE001 -- a convenience; the button still works
+            log.exception("could not look for the password export")
+            found = None
+        if found is not None:
+            labels = {key: target.title for key, target in self.password_targets_by_key.items()}
+            key = passwords_mod.which_browser(found, self.password_watch, labels)
+            if key is not None:
+                del self.password_watch[key]
+                log.info("found the %s password export", key)
+                self._ingest_password_csv(key, found)
+                status = self.password_status.get(key)
+                if status is not None and key in self.data.passwords_added:
+                    status.configure(
+                        text=f"Found {found.name} in {found.parent.name} and added it "
+                        "— it travels encrypted only."
+                    )
+        if self.password_watch:
+            self.password_watch_scheduled = True
+            self.root.after(self.PASSWORD_WATCH_MS, self._poll_password_exports)
 
     def _copy_address(self, address: str) -> bool:
         """Put the export page's address on the clipboard. True when it went.

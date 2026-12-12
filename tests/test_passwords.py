@@ -641,3 +641,39 @@ def test_edge_keeps_its_passwords_under_autofill_not_in_a_password_manager():
     assert "edge://settings/autofill/passwords" in " ".join(
         passwords.import_followup(edge).steps
     )
+
+
+# --- noticing the export arrive ------------------------------------------------
+def test_only_a_password_export_saved_after_the_click_is_found(tmp_path):
+    import os
+    import time
+
+    from winmigrate import passwords as passwords_mod
+
+    since = time.time()
+    old = tmp_path / "Brave Passwords.csv"
+    old.write_text("url,username,password\n", encoding="utf-8")
+    os.utime(old, (since - 600, since - 600))
+    (tmp_path / "notes.csv").write_text("a,b\n", encoding="utf-8")
+    assert passwords_mod.find_new_export([tmp_path, tmp_path / "missing"], since) is None
+
+    fresh = tmp_path / "Brave Passwords (1).csv"
+    fresh.write_text("﻿name,url,username,password\n", encoding="utf-8")
+    assert passwords_mod.find_new_export([tmp_path], since) == fresh
+    assert passwords_mod.find_new_export([tmp_path], since, ignore={fresh}) is None
+
+
+def test_a_found_export_goes_to_the_browser_it_is_named_after():
+    from pathlib import Path
+
+    from winmigrate import passwords as passwords_mod
+
+    watching = {"brave": 10.0, "edge": 20.0}
+    labels = {"brave": "Brave", "edge": "Microsoft Edge"}
+    assert passwords_mod.which_browser(Path("Brave Passwords.csv"), watching, labels) == "brave"
+    assert passwords_mod.which_browser(
+        Path("Microsoft Edge Passwords.csv"), watching, labels
+    ) == "edge"
+    # Firefox calls it logins.csv: the browser opened last.
+    assert passwords_mod.which_browser(Path("logins.csv"), watching, labels) == "edge"
+    assert passwords_mod.which_browser(Path("x.csv"), {}, labels) is None

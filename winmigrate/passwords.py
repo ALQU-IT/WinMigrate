@@ -294,6 +294,83 @@ def looks_like_password_csv(text: str) -> bool:
     return all(column in columns for column in REQUIRED_CSV_COLUMNS)
 
 
+#: Where a browser's Save dialog puts the export: Downloads unless the person
+#: has moved it, and the two places people move it to.
+WATCH_FOLDERS = ("downloads", "documents", "desktop")
+
+#: Nothing a password export comes near; anything bigger is not one.
+MAX_EXPORT_BYTES = 64 * 1024 * 1024
+
+
+def watch_folders(env: Environment) -> list[Path]:
+    """The folders worth watching for an export the person is about to save."""
+    folders: list[Path] = []
+    for folder_id in WATCH_FOLDERS:
+        try:
+            folder = env.known_folder(folder_id)
+        except (KeyError, OSError, ValueError):
+            continue
+        if folder not in folders:
+            folders.append(folder)
+    return folders
+
+
+def find_new_export(folders: list[Path], since: float, ignore: set[Path] | None = None) -> Path | None:
+    """The newest password export saved in ``folders`` since ``since``, or None.
+
+    For the moment after the person pressed "Open <browser>" on WinMigrate's
+    page: the browser's own export (behind its own Windows Hello prompt) is
+    what writes the file, and this only notices it arrived, so they do not
+    have to go and find it again. Files older than the click are never taken
+    -- an export left over from last year is not the one they just made --
+    and only the header row is read, the same check a chosen file gets.
+    """
+    ignore = ignore or set()
+    found: list[tuple[float, Path]] = []
+    for folder in folders:
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.lower().endswith(".csv"):
+                continue
+            path = folder / entry.name
+            if path in ignore:
+                continue
+            try:
+                info = entry.stat()
+            except OSError:
+                continue
+            if not entry.is_file() or info.st_mtime < since or info.st_size > MAX_EXPORT_BYTES:
+                continue
+            found.append((info.st_mtime, path))
+    for _mtime, path in sorted(found, reverse=True):
+        try:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                header = handle.readline()
+        except OSError:
+            continue  # still being written, or locked: the next look gets it
+        if looks_like_password_csv(header):
+            return path
+    return None
+
+
+def which_browser(path: Path, watching: dict[str, float], labels: dict[str, str]) -> str | None:
+    """Which watched browser a found export belongs to.
+
+    The browsers name the file after themselves ("Brave Passwords.csv",
+    "Microsoft Edge Passwords.csv"); failing that, the one opened last.
+    """
+    if not watching:
+        return None
+    name = path.name.lower()
+    named = [key for key in watching if labels.get(key, key).split()[0].lower() in name]
+    if len(named) == 1:
+        return named[0]
+    return max(watching, key=lambda key: watching[key])
+
+
 def build_password_item(target: ExportTarget, csv_path: Path) -> Item:
     """Stage a user-produced CSV as an encrypted-only password item.
 

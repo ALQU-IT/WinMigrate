@@ -3034,3 +3034,93 @@ def test_letting_windows_set_the_default_apps_is_asked_for_and_needs_admin(
     wizard._take_over_defaults()
     assert len(taken) == 1 and "set at next sign-in" in wizard.defaults_result.cget("text")
     assert button.cget("state") == "disabled"
+
+
+# --- picking the export up by itself -----------------------------------------
+def test_the_export_is_picked_up_by_itself_once_the_browser_saves_it(
+    monkeypatch, profile: Path
+):
+    """After "Open Google Chrome" the browser runs its own export, behind its own
+    Windows Hello prompt, and saves a CSV. Making the person then go and find
+    that file again was a step for nothing: the page notices it arrive."""
+    import os
+    import time
+
+    from winmigrate import passwords as passwords_mod
+
+    chrome_with_local_passwords(profile)
+    downloads = profile / "Downloads"
+    downloads.mkdir(exist_ok=True)
+    old = downloads / "Chrome Passwords (old).csv"
+    old.write_text("url,username,password\nhttps://old,me,pw\n", encoding="utf-8")
+    long_ago = time.time() - 3600
+    os.utime(old, (long_ago, long_ago))
+    (downloads / "budget.csv").write_text("month,amount\nJan,3\n", encoding="utf-8")
+
+    wizard, _ = open_window(monkeypatch, {"profile_root": str(profile)})
+    wizard._show(Step.SCANNING)
+    assert pump(wizard) == "scanned"
+    wizard._show(Step.PASSWORDS)
+    monkeypatch.setattr(passwords_mod, "open_export_page", lambda target, env=None: True)
+
+    wizard._open_export_page("chrome")
+    assert "chrome" in wizard.password_watch
+    assert "picks the file up by itself" in wizard.password_status["chrome"].cget("text")
+
+    # Nothing new yet: an old export and a spreadsheet are not it.
+    wizard._poll_password_exports()
+    assert "chrome" not in wizard.data.passwords_added
+    assert "chrome" in wizard.password_watch
+
+    fresh = downloads / "Chrome Passwords.csv"
+    fresh.write_text("name,url,username,password,note\nS,https://x,me,pw,\n", encoding="utf-8")
+    wizard._poll_password_exports()
+
+    added = wizard.data.passwords_added["chrome"]
+    assert added.csv_path == fresh
+    assert "Found Chrome Passwords.csv in Downloads" in wizard.password_status["chrome"].cget("text")
+    assert "chrome" not in wizard.password_watch
+
+
+def test_nothing_is_watched_unless_the_person_opened_the_browser(monkeypatch, profile: Path):
+    from winmigrate import passwords as passwords_mod
+
+    chrome_with_local_passwords(profile)
+    (profile / "Downloads").mkdir(exist_ok=True)
+    wizard, _ = open_window(monkeypatch, {"profile_root": str(profile)})
+    wizard._show(Step.SCANNING)
+    assert pump(wizard) == "scanned"
+    wizard._show(Step.PASSWORDS)
+    (profile / "Downloads" / "Chrome Passwords.csv").write_text(
+        "url,username,password\nhttps://x,me,pw\n", encoding="utf-8"
+    )
+
+    wizard._poll_password_exports()
+    assert wizard.data.passwords_added == {}
+
+    # And a browser that could not be started is not waited for.
+    monkeypatch.setattr(passwords_mod, "open_export_page", lambda target, env=None: False)
+    wizard._open_export_page("chrome")
+    assert wizard.password_watch == {}
+
+
+def test_watching_stops_when_the_page_is_left(monkeypatch, profile: Path):
+    """Once the backup is under way, a file that turns up can no longer be in it."""
+    from winmigrate import passwords as passwords_mod
+
+    chrome_with_local_passwords(profile)
+    (profile / "Downloads").mkdir(exist_ok=True)
+    wizard, _ = open_window(monkeypatch, {"profile_root": str(profile)})
+    wizard._show(Step.SCANNING)
+    assert pump(wizard) == "scanned"
+    wizard._show(Step.PASSWORDS)
+    monkeypatch.setattr(passwords_mod, "open_export_page", lambda target, env=None: True)
+    wizard._open_export_page("chrome")
+    wizard.step = Step.CONFIRM
+    (profile / "Downloads" / "Chrome Passwords.csv").write_text(
+        "url,username,password\nhttps://x,me,pw\n", encoding="utf-8"
+    )
+
+    wizard._poll_password_exports()
+
+    assert wizard.data.passwords_added == {} and wizard.password_watch == {}
