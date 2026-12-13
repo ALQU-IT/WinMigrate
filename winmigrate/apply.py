@@ -1463,15 +1463,20 @@ def windhawk_archive(directory: Path) -> Path | None:
     """The Windhawk backup a restore put beside the install files, if any."""
     from .scan import windhawk as windhawk_mod  # noqa: PLC0415
 
-    archive = Path(directory) / windhawk_mod.ARCHIVE_NAME
-    return archive if archive.is_file() else None
+    for name in (windhawk_mod.ARCHIVE_NAME, windhawk_mod.LEGACY_ARCHIVE_NAME):
+        archive = Path(directory) / name
+        if archive.is_file():
+            return archive
+    return None
 
 
 def apply_windhawk(archive: Path, env=None, runner=process.run) -> Result:
-    """Hand the backup to Windhawk's own ``data import``.
+    """Put the Windhawk backup back into the Windhawk installed here.
 
-    Windhawk reinstalls each mod (its source travels in the backup) and puts
-    its settings and the app's own settings back. Nothing until Windhawk is on
+    A ``windhawk-cli`` export goes to Windhawk's own ``data import``, which
+    reinstalls each mod and applies its settings; a Windhawk 1.x backup (a zip
+    of its registry values and mod folders) is put back file by file and
+    value by value, with Windhawk stopped meanwhile. Nothing until Windhawk is on
     this machine: the restore asks first, and the install step asks again once
     the programs have arrived. A marker beside the backup stops it being
     imported twice.
@@ -1489,11 +1494,27 @@ def apply_windhawk(archive: Path, env=None, runner=process.run) -> Result:
             "app", "Windhawk mods", Outcome.SKIPPED,
             "Windhawk is not installed yet; they are put back once it is",
         )
+    if archive.suffix.lower() == ".zip":
+        result = _apply_windhawk_files(archive, install, env, runner)
+    else:
+        result = _apply_windhawk_export(archive, install, env, runner)
+    if result.outcome is Outcome.APPLIED:
+        try:
+            done.write_text("imported\n", encoding="utf-8")
+        except OSError:
+            pass
+    return result
+
+
+def _apply_windhawk_export(archive: Path, install, env, runner) -> Result:
+    """A ``windhawk-cli data export``: Windhawk's own import does the work."""
+    from .scan import windhawk as windhawk_mod  # noqa: PLC0415
+
     if not install.has_cli:
         return Result(
             "app", "Windhawk mods", Outcome.SKIPPED,
-            "this Windhawk is too old to import a backup; update it, then press "
-            "Install again (or import the file in Windhawk's settings)",
+            "this backup was made by a newer Windhawk than the one installed here; "
+            "update Windhawk, then press Install again",
         )
     if not env.is_windows and runner is process.run:
         return Result("app", "Windhawk mods", Outcome.SKIPPED, "not on Windows")
@@ -1502,8 +1523,71 @@ def apply_windhawk(archive: Path, env=None, runner=process.run) -> Result:
     )
     if not completed.ok:
         return Result("app", "Windhawk mods", Outcome.FAILED, completed.summary())
-    try:
-        done.write_text("imported\n", encoding="utf-8")
-    except OSError:
-        pass
     return Result("app", "Windhawk mods", Outcome.APPLIED, "reinstalled with their settings")
+
+
+def _apply_windhawk_files(archive: Path, install, env, runner) -> Result:
+    """Windhawk 1.x: stop it, put its mod folders and registry values back, start it.
+
+    Stopped first so nothing has a mod open while it is replaced, and started
+    again so the engine loads what is now there. Only the folders and keys the
+    backup is allowed to carry are written, whatever the zip claims.
+    """
+    import json  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+
+    from .scan import windhawk as windhawk_mod  # noqa: PLC0415
+
+    if install.portable or install.app_data is None:
+        return Result(
+            "app", "Windhawk mods", Outcome.SKIPPED,
+            "the Windhawk here is portable; copy the mods across in Windhawk itself",
+        )
+    live = env.is_windows or runner is not process.run
+    stopped = False
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            tree = json.loads(bundle.read(windhawk_mod.REGISTRY_MEMBER)).get("keys", {})
+            members = windhawk_mod.legacy_members(bundle)
+            if not isinstance(tree, dict):
+                raise ValueError("the registry part is not a list of keys")
+            if live:
+                runner([str(install.exe), "-exit", "-wait", "-timeout", "30000"], timeout=60)
+                stopped = True
+            written = 0
+            for info, relative in members:
+                target = install.app_data.joinpath(*relative.parts)
+                if not pathutil.is_within(target, install.app_data):
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(bundle.read(info))
+                written += 1
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+        if stopped:
+            # Never leave it stopped: whatever it had before still works.
+            runner([str(install.exe), "-restart", "-tray-only", "-timeout", "30000"], timeout=90)
+        return Result("app", "Windhawk mods", Outcome.FAILED, f"could not put them back: {exc}")
+    hive, root = install.registry
+    values = 0
+    for relative, entries in sorted(tree.items()):
+        if not isinstance(entries, dict) or not windhawk_mod.legacy_key_allowed(str(relative)):
+            continue
+        for name, typed in entries.items():
+            if not isinstance(typed, list) or len(typed) != 2:
+                continue
+            kind, value = typed
+            key = f"{root}\\{relative}"
+            if kind == "dword" and isinstance(value, int) and not isinstance(value, bool):
+                values += bool(env.write_registry_dword(hive, key, str(name), value))
+            elif kind == "sz" and isinstance(value, str):
+                values += bool(env.write_registry_value(hive, key, str(name), value))
+    if live:
+        runner([str(install.exe), "-restart", "-tray-only", "-timeout", "30000"], timeout=90)
+    mods = len(windhawk_mod.mod_names(tree))
+    log.info("windhawk 1.x: %d file(s), %d value(s), %d mod(s)", written, values, mods)
+    if not values:
+        return Result("app", "Windhawk mods", Outcome.FAILED, "none of the settings could be written")
+    return Result(
+        "app", "Windhawk mods", Outcome.APPLIED,
+        f"{mods} mod(s) put back with their settings; Windhawk was restarted",
+    )

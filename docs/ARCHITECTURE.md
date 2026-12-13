@@ -120,7 +120,8 @@ winmigrate/
                      that removes itself after the next sign-in)
     tasks.py         scheduled tasks somebody made (reported, never re-created)
     windhawk.py      Windhawk mods and settings, via Windhawk's own
-                     windhawk-cli data export / import
+                     windhawk-cli data export / import (2.x), or its
+                     registry tree and mod folders by hand (1.x)
     notepad.py       Notepad and Notepad++ sessions, unsaved tabs included
     displays.py      monitor arrangements (reported; replaying them risks a
                      machine that boots to a screen that never lights up)
