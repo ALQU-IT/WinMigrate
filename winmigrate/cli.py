@@ -895,6 +895,24 @@ def _put_back_taskbar(directory: Path, console: Console) -> None:
         console.print(f"  {mark}  {result.name}{detail}")
 
 
+def _put_back_windhawk(directory: Path, console: Console) -> None:
+    """Hand the Windhawk backup to Windhawk, now that it is installed."""
+    from . import apply as apply_mod
+    from . import restore as restore_mod
+
+    archive = apply_mod.windhawk_archive(directory)
+    if archive is None:
+        return
+    with console.status("[cyan]putting your Windhawk mods back…"):
+        result = apply_mod.apply_windhawk(
+            archive, env=restore_mod.settings_environment(directory.parent)
+        )
+    mark = {"applied": "[green]✓[/green]", "skipped": "[yellow]–[/yellow]"}.get(
+        result.outcome.value, "[red]✗[/red]"
+    )
+    console.print(f"\n[bold]Windhawk[/bold]\n  {mark}  {result.name}: {result.detail}")
+
+
 def _put_back_login_programs(directory: Path, console: Console) -> None:
     """Re-add the login programs whose programs this install just brought.
 
@@ -1062,6 +1080,7 @@ def cmd_reinstall(args: argparse.Namespace, console: Console) -> int:
             if args.results is None:
                 _put_back_login_programs(directory, console)
                 _put_back_taskbar(directory, console)
+                _put_back_windhawk(directory, console)
 
     if args.office is not None:
         if artifacts.office_configuration is None:

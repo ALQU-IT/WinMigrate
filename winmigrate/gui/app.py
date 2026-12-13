@@ -249,6 +249,8 @@ class WinMigrateWizard:
         #: and which checks are still running. See _describe_bundle.
         self._integrity: dict[tuple, tuple[bool, str | None]] = {}
         self._integrity_running: set[tuple] = set()
+        #: Windhawk's own import, running in the background after the install.
+        self.windhawk_running = False
         #: (package id, name shown) for the software page, and the restore the
         #: ticks on it belong to.
         self._software_packages: list[tuple[str, str]] = []
@@ -3284,6 +3286,7 @@ class WinMigrateWizard:
         """
         self._restore_startup_after_install()
         self._refresh_taskbar_after_install()
+        self._restore_windhawk_after_install()
 
     def _restore_startup_after_install(self) -> None:
         """Put back the login entries whose programs have just arrived.
@@ -3307,6 +3310,43 @@ class WinMigrateWizard:
         fresh = apply_mod.retry_startup(record, applied, env=getattr(report, "settings_env", None))
         if fresh:
             report.applied = apply_mod.supersede(applied, fresh)
+
+    def _restore_windhawk_after_install(self) -> None:
+        """Hand the Windhawk backup to Windhawk, now that it is installed.
+
+        In the background: Windhawk reinstalls each mod, which can take a
+        minute, and the page says so while it does.
+        """
+        from .. import apply as apply_mod  # noqa: PLC0415
+
+        report = self.restore_report
+        artifacts = getattr(report, "artifacts", None)
+        if report is None or artifacts is None or self.windhawk_running:
+            return
+        archive = apply_mod.windhawk_archive(Path(str(artifacts.directory)))
+        if archive is None:
+            return
+        earlier = [r for r in getattr(report, "applied", []) or [] if r.name == "Windhawk mods"]
+        if earlier and earlier[-1].outcome is apply_mod.Outcome.APPLIED:
+            return
+        self.windhawk_running = True
+        log.info("putting the Windhawk mods back")
+        threading.Thread(
+            target=self._windhawk_worker,
+            args=(archive, getattr(report, "settings_env", None)),
+            daemon=True,
+        ).start()
+
+    def _windhawk_worker(self, archive: Path, env: Any) -> None:
+        from .. import apply as apply_mod  # noqa: PLC0415
+
+        try:
+            result = apply_mod.apply_windhawk(archive, env=env)
+        except Exception as exc:  # noqa: BLE001 -- a line on the page, not a crash
+            result = apply_mod.Result(
+                "app", "Windhawk mods", apply_mod.Outcome.FAILED, str(exc)
+            )
+        self.events.put(("windhawk-done", result))
 
     def _manifest_record(self, item_id: str) -> dict | None:
         """One item's record out of the restored manifest, or None."""
@@ -3578,6 +3618,8 @@ class WinMigrateWizard:
         # files. It re-applied Wi-Fi, printers and the rest and then said
         # nothing about it, which is the one thing this tool must not do.
         lines += self._applied_lines(report)
+        if self.windhawk_running:
+            lines.append("  Windhawk: putting your mods back\u2026 (this can take a minute)")
         lines += self._install_lines()
         lines += self._reinstall_lines(report)
         for note in report.notes:
@@ -3814,6 +3856,18 @@ class WinMigrateWizard:
     def _handle(self, kind: str, payload: Any) -> None:
         from tkinter import messagebox  # noqa: PLC0415
 
+        if kind == "windhawk-done":
+            from .. import apply as apply_mod  # noqa: PLC0415
+
+            self.windhawk_running = False
+            log.info("windhawk mods: %s %s", payload.outcome.value, payload.detail)
+            if self.restore_report is not None:
+                self.restore_report.applied = apply_mod.supersede(
+                    getattr(self.restore_report, "applied", []) or [], [payload]
+                )
+            if self.step is Step.RESTORE_DONE:
+                self._render_restore_done()
+            return
         if kind == "bundle-checked":
             key, verdict = payload
             self._integrity_running.discard(key)

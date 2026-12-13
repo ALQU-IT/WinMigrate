@@ -3124,3 +3124,42 @@ def test_watching_stops_when_the_page_is_left(monkeypatch, profile: Path):
     wizard._poll_password_exports()
 
     assert wizard.data.passwords_added == {} and wizard.password_watch == {}
+
+
+# --- Windhawk, after the install ---------------------------------------------
+def test_windhawk_mods_go_back_in_the_background_once_it_is_installed(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    from winmigrate import apply as apply_mod
+
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    _with_software(wizard, tmp_path, ["RamenSoftware.Windhawk"])
+    archive = tmp_path / "WinMigrate-Reinstall" / "windhawk-user-data.json"
+    archive.write_text("{}", encoding="utf-8")
+    wizard.restore_report.applied.append(apply_mod.Result(
+        "app", "Windhawk mods", apply_mod.Outcome.SKIPPED, "Windhawk is not installed yet",
+    ))
+    handed: list = []
+
+    def fake_import(path, env=None):
+        handed.append(path)
+        return apply_mod.Result("app", "Windhawk mods", apply_mod.Outcome.APPLIED, "reinstalled")
+
+    monkeypatch.setattr(apply_mod, "apply_windhawk", fake_import)
+    wizard._show(Step.RESTORE_DONE)
+
+    wizard._restore_windhawk_after_install()
+    assert wizard.windhawk_running
+    wizard._render_restore_done()
+    assert "Windhawk: putting your mods back" in wizard.restore_done_text.cget("text")
+
+    assert pump(wizard, until=("windhawk-done",)) == "windhawk-done"
+    assert handed == [archive] and not wizard.windhawk_running
+    windhawk_lines = [r for r in wizard.restore_report.applied if r.name == "Windhawk mods"]
+    # The later answer replaces "not installed yet" rather than sitting beside it.
+    assert [r.outcome for r in windhawk_lines] == [apply_mod.Outcome.APPLIED]
+    assert "app Windhawk mods" in wizard.restore_done_text.cget("text")
+
+    # Already done: not again.
+    wizard._restore_windhawk_after_install()
+    assert not wizard.windhawk_running and handed == [archive]

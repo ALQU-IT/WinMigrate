@@ -123,6 +123,7 @@ def run_scan(
     _scan_notifications(env, result, progress)
     _scan_startup(env, result, config, progress)
     _scan_app_data(env, result, config, progress)
+    _scan_windhawk(env, result, progress)
     _scan_shell(env, result, config, progress)
     _scan_credentials(env, result, config, progress)
     _scan_associations(env, result, progress)
@@ -857,6 +858,24 @@ def _scan_app_data(
     _emit(progress, "Checking program data")
     items, followups = appdata_mod.scan_app_data(env, files_only=config.files_only)
     _measure_capture_items(items, config, env)
+    result.items.extend(items)
+    result.followups.extend(followups)
+
+
+def _scan_windhawk(
+    env: Environment, result: ScanResult, progress: ProgressCallback | None
+) -> None:
+    """Windhawk's mods and settings, through Windhawk's own backup command."""
+    from . import windhawk as windhawk_mod  # noqa: PLC0415 -- optional stage
+
+    try:
+        if windhawk_mod.find_install(env) is None:
+            return
+        _emit(progress, "Backing up Windhawk mods")
+        items, followups = windhawk_mod.scan_windhawk(env)
+    except Exception:  # noqa: BLE001 -- one program's backup must not stop the scan
+        log.exception("could not back up Windhawk")
+        return
     result.items.extend(items)
     result.followups.extend(followups)
 

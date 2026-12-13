@@ -1452,3 +1452,58 @@ def _first_line(text: str | None) -> str:
         if stripped:
             return stripped
     return ""
+
+
+# --- Windhawk: its own import, once it is installed --------------------------
+WINDHAWK_IMPORT_TIMEOUT = 15 * 60
+WINDHAWK_DONE = "windhawk-imported"
+
+
+def windhawk_archive(directory: Path) -> Path | None:
+    """The Windhawk backup a restore put beside the install files, if any."""
+    from .scan import windhawk as windhawk_mod  # noqa: PLC0415
+
+    archive = Path(directory) / windhawk_mod.ARCHIVE_NAME
+    return archive if archive.is_file() else None
+
+
+def apply_windhawk(archive: Path, env=None, runner=process.run) -> Result:
+    """Hand the backup to Windhawk's own ``data import``.
+
+    Windhawk reinstalls each mod (its source travels in the backup) and puts
+    its settings and the app's own settings back. Nothing until Windhawk is on
+    this machine: the restore asks first, and the install step asks again once
+    the programs have arrived. A marker beside the backup stops it being
+    imported twice.
+    """
+    from .platform_win import Environment  # noqa: PLC0415
+    from .scan import windhawk as windhawk_mod  # noqa: PLC0415
+
+    env = env or Environment.live()
+    done = archive.with_name(WINDHAWK_DONE)
+    if done.exists():
+        return Result("app", "Windhawk mods", Outcome.APPLIED, "already put back")
+    install = windhawk_mod.find_install(env)
+    if install is None:
+        return Result(
+            "app", "Windhawk mods", Outcome.SKIPPED,
+            "Windhawk is not installed yet; they are put back once it is",
+        )
+    if not install.has_cli:
+        return Result(
+            "app", "Windhawk mods", Outcome.SKIPPED,
+            "this Windhawk is too old to import a backup; update it, then press "
+            "Install again (or import the file in Windhawk's settings)",
+        )
+    if not env.is_windows and runner is process.run:
+        return Result("app", "Windhawk mods", Outcome.SKIPPED, "not on Windows")
+    completed = runner(
+        windhawk_mod.import_command(install, archive), timeout=WINDHAWK_IMPORT_TIMEOUT
+    )
+    if not completed.ok:
+        return Result("app", "Windhawk mods", Outcome.FAILED, completed.summary())
+    try:
+        done.write_text("imported\n", encoding="utf-8")
+    except OSError:
+        pass
+    return Result("app", "Windhawk mods", Outcome.APPLIED, "reinstalled with their settings")

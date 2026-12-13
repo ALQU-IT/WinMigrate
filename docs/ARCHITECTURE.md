@@ -119,6 +119,8 @@ winmigrate/
                      request, hands Windows' own default-apps policy a list
                      that removes itself after the next sign-in)
     tasks.py         scheduled tasks somebody made (reported, never re-created)
+    windhawk.py      Windhawk mods and settings, via Windhawk's own
+                     windhawk-cli data export / import
     notepad.py       Notepad and Notepad++ sessions, unsaved tabs included
     displays.py      monitor arrangements (reported; replaying them risks a
                      machine that boots to a screen that never lights up)

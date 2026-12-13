@@ -576,6 +576,12 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
             report.applied.extend(
                 apply_mod.apply_notifications(records["settings:notifications"], env=env)
             )
+        windhawk = (
+            apply_mod.windhawk_archive(Path(str(report.artifacts.directory)))
+            if report.artifacts is not None else None
+        ) or apply_mod.windhawk_archive(destination / "WinMigrate-Reinstall")
+        if windhawk is not None:
+            report.applied.append(apply_mod.apply_windhawk(windhawk, env=env))
         if "settings:wallpaper" in records:
             report.applied.extend(
                 apply_mod.apply_wallpaper(
