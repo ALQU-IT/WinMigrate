@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from .util import paths as pathutil
+from .util import process
 
 log = logging.getLogger(__name__)
 
@@ -220,6 +221,8 @@ def _run_powershell(script: str) -> str:
         text=True,
         timeout=SNAPSHOT_TIMEOUT_SECONDS,
         check=False,
+        # No console window flashing up over the wizard; see process.no_window_flags.
+        creationflags=process.no_window_flags(),
     )
     if completed.returncode != 0:
         raise ShadowCopyError(

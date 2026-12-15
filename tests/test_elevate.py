@@ -363,3 +363,42 @@ def test_only_a_standard_account_is_switched_by_elevating(monkeypatch):
     assert elevate.elevation_switches_account() is False
     monkeypatch.setattr(elevate, "is_elevated", lambda: True)
     assert elevate.elevation_switches_account(token_type=1) is False
+
+
+def test_an_administrator_is_asked_before_the_window_opens(monkeypatch):
+    """Asking at start means the window opens elevated rather than closing and
+    reopening partway through the first page."""
+    monkeypatch.setattr(elevate, "is_windows", lambda: True)
+    monkeypatch.setattr(elevate, "is_elevated", lambda: False)
+    limited = elevate._TOKEN_ELEVATION_TYPE_LIMITED
+    assert elevate.should_elevate_at_start({}, token_type=limited) is True
+    # A standard user would be running as somebody else: not at start.
+    assert elevate.should_elevate_at_start({}, token_type=1) is False
+    # The copy that was just started elevated, or a refused prompt: not again.
+    assert elevate.should_elevate_at_start(
+        {"elevation_attempted": True}, token_type=limited
+    ) is False
+
+
+def test_no_prompt_at_start_when_already_elevated_or_off_windows(monkeypatch):
+    monkeypatch.setattr(elevate, "is_windows", lambda: True)
+    monkeypatch.setattr(elevate, "is_elevated", lambda: True)
+    assert elevate.should_elevate_at_start({}, token_type=3) is False
+    monkeypatch.setattr(elevate, "is_windows", lambda: False)
+    monkeypatch.setattr(elevate, "is_elevated", lambda: False)
+    assert elevate.should_elevate_at_start({}, token_type=3) is False
+
+
+def test_the_command_lines_options_survive_elevation_at_start():
+    arguments = elevate.arguments_for({
+        "mode": "restore",
+        "restore_as_admin": True,
+        "profile_root": r"C:\Users\Bob Smith",
+        "include_software": False,
+    })
+    assert arguments[:2] == ["gui", elevate.ALREADY_TRIED_FLAG]
+    assert arguments[arguments.index("--mode") + 1] == "restore"
+    assert "--restore-as-admin" in arguments
+    assert arguments[arguments.index("--profile-root") + 1] == r"C:\Users\Bob Smith"
+    assert "--no-software" in arguments
+    assert elevate.arguments_for({}) == ["gui", elevate.ALREADY_TRIED_FLAG]
