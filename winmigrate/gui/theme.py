@@ -462,6 +462,10 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
         lightcolor=palette.rule, darkcolor=palette.rule,
         insertcolor=palette.ink, borderwidth=1, relief="flat", padding=(8, 7),
         selectbackground=palette.accent, selectforeground=palette.accent_ink,
+        # The four corner pixels of clam's field are drawn in the plain
+        # background, which defaults to clam's light grey: four white dots on
+        # the dark page.
+        background=surfaces.page,
     )
     focused = [("focus", palette.accent)]
     for prefix in ("Wizard.", ""):

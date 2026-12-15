@@ -72,6 +72,14 @@ def test_a_pane_has_a_lit_top_edge_and_a_shaded_bottom():
         assert brightness(highlight) > brightness("#808080") > brightness(shade)
 
 
+def test_the_lit_edge_on_a_dark_pane_is_a_hint_not_a_white_line():
+    """At 55% towards white the top edge of every dark panel showed as a bright
+    ruled line. It should lift the pane by a few shades, no more."""
+    highlight, _ = glass.edges("#2c2c3c", True)
+    lift = sum(glass.parse(highlight)) / 3 - sum(glass.parse("#2c2c3c")) / 3
+    assert 0 < lift < 40
+
+
 # --- the wash ---------------------------------------------------------------
 def test_a_gradient_starts_and_ends_where_it_was_told_to():
     bands = glass.wash_bands("#000000", "#ffffff", 5)

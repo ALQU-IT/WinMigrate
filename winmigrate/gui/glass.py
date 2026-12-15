@@ -91,9 +91,13 @@ def edges(surface: str, dark: bool) -> tuple[str, str]:
     bottom, and a rounded rectangle with those two hairlines reads as a pane
     with thickness, where the same rectangle without them reads as a coloured
     box.
+
+    On a dark pane the highlight has to stay faint. At more than half way to
+    white it stopped reading as an edge catching light and read as a bright
+    white line ruled across the top of every panel.
     """
     return (
-        blend(surface, "#ffffff", 0.55 if dark else 0.85),
+        blend(surface, "#ffffff", 0.12 if dark else 0.85),
         blend(surface, "#000000", 0.22 if dark else 0.07),
     )
 
