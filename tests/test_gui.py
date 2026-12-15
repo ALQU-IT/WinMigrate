@@ -326,6 +326,45 @@ def test_every_ttk_style_the_window_uses_is_configured():
     assert recorder.configured == other.configured
 
 
+def test_fields_and_bars_created_without_a_style_still_get_the_palette():
+    """Every field and progress bar in the window is made without naming a
+    style, so a palette given only to "Wizard.TEntry" and its bar never reached
+    them: white fields on the dark page and beige bars that, full, read as
+    greyed out. The plain names have to carry the palette too."""
+    from winmigrate.gui import theme
+
+    class Recorder:
+        def __init__(self):
+            self.styles: dict[str, dict] = {}
+
+        def theme_use(self, name):
+            pass
+
+        def configure(self, name, **kwargs):
+            self.styles.setdefault(name, {}).update(kwargs)
+
+        def map(self, *a, **k):
+            pass
+
+        def layout(self, *a, **k):
+            pass
+
+    for palette in (theme.LIGHT, theme.DARK):
+        recorder = Recorder()
+        theme.apply(recorder, "Segoe UI", palette)
+        assert recorder.styles["Horizontal.TProgressbar"]["background"] == palette.accent
+        assert recorder.styles["TEntry"]["foreground"] == palette.ink
+        assert recorder.styles["TEntry"] == recorder.styles["Wizard.TEntry"]
+
+
+def test_hints_are_indented_by_packing_not_by_spaces():
+    """Spaces at the front of a wrapped hint indent its first line only; the
+    rest run back out to the margin, under the tick box instead of its words."""
+    import re
+
+    assert not re.search(r'text=f?"\s{3,}', _app_source())
+
+
 def test_the_passphrase_is_dropped_when_the_job_ends_not_when_it_starts():
     """It used to be cleared the moment the worker had it, which looked careful
     and set a trap: a capture that fails at ninety per cent sends the user back

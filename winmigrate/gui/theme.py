@@ -171,6 +171,11 @@ CARD_RADIUS = 10
 #: The gap between panels, which is where the wash shows through. Too small and
 #: the panels merge into one sheet and the layering disappears.
 CARD_GAP = 16
+#: How far a hint sits in under the tick box or radio it explains: the width of
+#: the indicator plus its margin, so the hint starts where the label's words
+#: start. It used to be five spaces at the front of the text, which indents the
+#: first line only -- every wrapped line after it ran back out to the margin.
+INDENT = 22
 
 
 def font_family(probe=None) -> str:
@@ -265,6 +270,27 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
                     font=(family, BODY_SIZE + 3, "bold"))
     style.configure("RailNote.TLabel", background=surfaces.rail, foreground=palette.ink_faint,
                     font=(family, SMALL_SIZE))
+
+    # The log link at the foot of the rail: text, not a button shape, but a
+    # real button underneath so it takes focus and answers Enter and Space.
+    style.configure(
+        "RailLink.TButton", background=surfaces.rail, foreground=palette.ink_soft,
+        font=(family, SMALL_SIZE, "underline"), padding=(6, 3), borderwidth=0,
+        relief="flat", focuscolor=palette.accent, bordercolor=surfaces.rail,
+        lightcolor=surfaces.rail, darkcolor=surfaces.rail,
+    )
+    # Its own layout: the plain button layout is replaced with a rounded face
+    # further down, and a link drawn on one is a small grey lozenge.
+    style.layout("RailLink.TButton", [
+        ("Button.focus", {"sticky": "nsew", "children": [
+            ("Button.padding", {"sticky": "nsew", "children": [
+                ("Button.label", {"sticky": "nswe"}),
+            ]}),
+        ]}),
+    ])
+    style.map("RailLink.TButton",
+              background=[("active", surfaces.rail), ("pressed", surfaces.rail)],
+              foreground=[("active", palette.accent), ("pressed", palette.accent)])
 
     quiet = glass.blend(surfaces.band, palette.ink, 0.05)
     style.configure(
@@ -404,7 +430,12 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
 
     # Separators, scrollbars and the progress bar: the leftovers that give a
     # window away when everything else has been styled.
-    style.configure("TSeparator", background=palette.rule)
+    #
+    # clam draws a separator from its border colours as well as its
+    # background, so naming only the background left the line under each
+    # heading mid-grey rather than the rule colour.
+    style.configure("TSeparator", background=palette.rule, bordercolor=palette.rule,
+                    lightcolor=palette.rule, darkcolor=palette.rule)
     style.configure(
         "Wizard.Vertical.TScrollbar",
         background=glass.blend(surfaces.page, palette.ink, 0.18),
@@ -413,24 +444,33 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     )
     style.map("Wizard.Vertical.TScrollbar",
               background=[("active", glass.blend(surfaces.page, palette.ink, 0.30))])
-    style.configure(
-        "Wizard.Horizontal.TProgressbar",
-        background=palette.accent,
-        troughcolor=glass.blend(surfaces.page, palette.ink, 0.08),
-        bordercolor=surfaces.page, lightcolor=palette.accent,
+    # The bars and fields are styled under their plain names as well as the
+    # Wizard ones. Every field and bar in the window is created without naming
+    # a style, so the Wizard versions were defined and never used: the fields
+    # stayed clam's white boxes -- glaring on the dark page -- and the bars
+    # stayed clam's beige, which full reads as greyed out rather than done.
+    # Styling the defaults covers the widgets that exist and any added later.
+    trough = glass.blend(surfaces.page, palette.ink, 0.08)
+    bar = dict(
+        background=palette.accent, troughcolor=trough,
+        bordercolor=trough, lightcolor=palette.accent,
         darkcolor=palette.accent, borderwidth=0, thickness=6,
     )
-    style.configure(
-        "Wizard.TEntry",
+    field = dict(
         fieldbackground=glass.blend(surfaces.page, palette.ink, 0.04),
         foreground=palette.ink, bordercolor=palette.rule,
         lightcolor=palette.rule, darkcolor=palette.rule,
         insertcolor=palette.ink, borderwidth=1, relief="flat", padding=(8, 7),
+        selectbackground=palette.accent, selectforeground=palette.accent_ink,
     )
-    style.map("Wizard.TEntry",
-              bordercolor=[("focus", palette.accent)],
-              lightcolor=[("focus", palette.accent)],
-              darkcolor=[("focus", palette.accent)])
+    focused = [("focus", palette.accent)]
+    for prefix in ("Wizard.", ""):
+        style.configure(f"{prefix}Horizontal.TProgressbar", **bar)
+        style.configure(f"{prefix}TEntry", **field)
+        style.map(f"{prefix}TEntry", bordercolor=focused, lightcolor=focused,
+                  darkcolor=focused,
+                  fieldbackground=[("disabled", surfaces.page)],
+                  foreground=[("disabled", palette.ink_faint)])
     # Without this the selection keeps clam's default blue, which on the dark
     # page is the one thing louder than the accent.
     style.map(

@@ -341,7 +341,8 @@ def test_the_window_says_where_its_log_is_while_it_is_still_running(
     )
     wizard.use_vss.set(False)
 
-    assert log_path.name in wizard.log_label.cget("text")
+    assert wizard.log_label.cget("text") == "Open the log"
+    assert wizard.log_label._packed
 
     wizard._show(Step.SCANNING)
     assert pump(wizard) == "scanned"

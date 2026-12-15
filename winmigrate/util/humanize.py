@@ -39,3 +39,26 @@ def duration(seconds: float) -> str:
         return f"{minutes}m {secs:02d}s"
     hours, minutes = divmod(minutes, 60)
     return f"{hours}h {minutes:02d}m"
+
+
+def when(utc_stamp: str | None) -> str:
+    """An ISO-8601 UTC stamp as local time, the way a person says it.
+
+    ``2026-12-15T22:34:40Z`` becomes ``15 December 2026 at 23:34`` on a machine
+    an hour ahead of UTC. The raw stamp is in UTC and carries a ``T`` and a
+    ``Z``, which reads as a code rather than a date -- and on a machine in
+    another time zone, as the wrong time. Anything that does not parse is
+    handed back as it came, so an odd header is shown rather than hidden.
+    """
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    if not utc_stamp:
+        return "at an unknown time"
+    try:
+        moment = datetime.fromisoformat(str(utc_stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return str(utc_stamp)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone()
+    return f"{local.day} {local:%B %Y} at {local:%H:%M}"

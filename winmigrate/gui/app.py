@@ -354,23 +354,25 @@ class WinMigrateWizard:
             # Filled across the rail rather than sized to its text, so the step
             # the user is on reads as a selected row instead of a stray
             # coloured word.
-            label.pack(fill="x", padx=10, pady=1)
+            label.pack(fill="x", padx=10, pady=2)
             self.rail_labels.append(label)
 
         # Pinned to the bottom of the rail rather than mentioned once at the
         # end: the moment someone wants the log is the moment something looks
         # wrong, which is in the middle, not after.
-        self.log_label = ttk.Label(
+        # A link rather than the file's name. The name is thirty characters on
+        # a rail with room for about twenty, so it broke in the middle of the
+        # date and still told nobody where the file was. Clicking it opens the
+        # log itself, which is what someone reaching for it wants to read.
+        self.log_label = ttk.Button(
             self.rail,
             text=self._log_note(),
-            style="RailNote.TLabel",
-            # The rail frame is inset inside its panel, so the text has less
-            # room than the rail is wide. Wrapping to the panel's full width
-            # runs the last word off the edge.
-            wraplength=theme.RAIL_WIDTH - 52,
-            justify="left",
+            style="RailLink.TButton",
+            command=self._open_log,
+            cursor="hand2",
         )
-        self.log_label.pack(side="bottom", anchor="w", padx=16, pady=(0, 16))
+        if self.log_path is not None:
+            self.log_label.pack(side="bottom", anchor="w", padx=12, pady=(0, 14))
 
         head = ttk.Frame(body, style="Page.TFrame")
         head.pack(fill="x", padx=theme.PAD, pady=(22, 0))
@@ -380,7 +382,14 @@ class WinMigrateWizard:
             head, text="", style="Subtitle.TLabel", wraplength=640, justify="left"
         )
         self.subtitle_label.pack(anchor="w", pady=(8, 0))
-        ttk.Separator(body, orient="horizontal").pack(fill="x", padx=theme.PAD, pady=16)
+        # A one-pixel line in the rule colour, not a ttk.Separator: every theme
+        # draws that as a groove -- a grey line over a white one -- whatever
+        # colour it is given, which on a frosted page reads as an engraved
+        # 1990s divider.
+        self.tk.Frame(
+            body, height=1, background=self.palette.rule,
+            highlightthickness=0, borderwidth=0,
+        ).pack(fill="x", padx=theme.PAD, pady=16)
 
         # A viewport, not a frame. A page is as tall as its content, the panel
         # is as tall as the window, and when the first exceeds the second the
@@ -590,15 +599,25 @@ class WinMigrateWizard:
         self._go_next()
 
     def _log_note(self) -> str:
-        """One line for the rail: the log's name, not its whole path.
+        """The rail's link to the log, or nothing when there is no log.
 
-        The rail is narrow and the folder is one the user is already standing
-        in -- it is beside the program. The full path goes in the log itself and
-        on the last page, where there is room for it.
+        The full path goes in the log itself and on the last page, where there
+        is room for it.
         """
         if self.log_path is None:
             return ""
-        return f"log\n{self.log_path.name}"
+        return "Open the log"
+
+    def _open_log(self) -> None:
+        """Show the log in whatever opens .log files -- Notepad, by default."""
+        if self.log_path is None:
+            return
+        try:
+            if elevate.is_windows():
+                os.startfile(str(self.log_path))  # noqa: S606 -- the user's own log
+        except OSError as exc:
+            log.warning("could not open the log %s: %s", self.log_path, exc)
+            self._open_folder(self.log_path.parent)
 
     # --- pages -------------------------------------------------------------
     def _build_pages(self) -> None:
@@ -663,8 +682,8 @@ class WinMigrateWizard:
                 style="Wizard.TRadiobutton",
                 command=self._mode_changed,
             ).pack(anchor="w", pady=(14, 0))
-            ttk.Label(page, text="     " + blurb, style="Hint.TLabel", wraplength=600,
-                      justify="left").pack(anchor="w")
+            ttk.Label(page, text="" + blurb, style="Hint.TLabel", wraplength=600,
+                      justify="left").pack(anchor="w", padx=(theme.INDENT, 0))
             if value == Mode.RESTORE.value:
                 # Ticked before anything has been typed, because agreeing to it
                 # restarts the program: asking later would throw away the
@@ -684,7 +703,7 @@ class WinMigrateWizard:
                 )
                 self.admin_hint = ttk.Label(
                     page,
-                    text="     Installing programs for the whole machine needs "
+                    text="Installing programs for the whole machine needs "
                     "administrator rights. Without them the files, settings and "
                     "taskbar still come back \u2014 the programs are listed for you "
                     "to install yourself.",
@@ -693,7 +712,7 @@ class WinMigrateWizard:
                     justify="left",
                 )
                 self.admin_check.pack(anchor="w", pady=(6, 0), padx=(26, 0))
-                self.admin_hint.pack(anchor="w")
+                self.admin_hint.pack(anchor="w", padx=(26 + theme.INDENT, 0))
             if value == Mode.RESTORE.value and self.found_bundles:
                 found = defaults.describe_bundle_file(self.found_bundles[0])
                 extra = (
@@ -702,11 +721,11 @@ class WinMigrateWizard:
                 )
                 ttk.Label(
                     page,
-                    text=f"     Found here: {found}{extra}",
+                    text=f"Found here: {found}{extra}",
                     style="Good.TLabel",
                     wraplength=600,
                     justify="left",
-                ).pack(anchor="w")
+                ).pack(anchor="w", padx=(theme.INDENT, 0))
 
     def _page_source(self, page: Any) -> None:
         tk, ttk = self.tk, self.ttk
@@ -974,21 +993,21 @@ class WinMigrateWizard:
         ).pack(anchor="w", pady=(6, 0))
         ttk.Label(
             page,
-            text="     Wi-Fi networks, printers, mapped drives and your own "
+            text="Wi-Fi networks, printers, mapped drives and your own "
             "environment variables. Nothing that needs a password or a licence: "
             "those stay on the list at the end for you to do.",
             style="Hint.TLabel",
             wraplength=620,
             justify="left",
-        ).pack(anchor="w")
+        ).pack(anchor="w", padx=(theme.INDENT, 0))
         ttk.Label(
             page,
-            text="     Off, your own version of a file is kept and the backup's copy "
+            text="Off, your own version of a file is kept and the backup's copy "
             "is left out. Identical files are skipped either way.",
             style="Hint.TLabel",
             wraplength=620,
             justify="left",
-        ).pack(anchor="w")
+        ).pack(anchor="w", padx=(theme.INDENT, 0))
 
         self.restore_summary = ttk.Label(
             page, text="", style="Body.TLabel", justify="left", wraplength=640
@@ -1154,7 +1173,8 @@ class WinMigrateWizard:
                 page, text=text, variable=var, style="Wizard.TCheckbutton",
                 command=self._refresh_buttons,
             ).pack(anchor="w", pady=(8, 0))
-            ttk.Label(page, text="     " + hint, style="Hint.TLabel").pack(anchor="w")
+            ttk.Label(page, text=hint, style="Hint.TLabel", wraplength=600,
+                      justify="left").pack(anchor="w", padx=(theme.INDENT, 0))
 
         self.elevation_note = ttk.Label(page, text="", style="Warn.TLabel", wraplength=620)
         self.elevation_note.pack(anchor="w", pady=(16, 0))
@@ -1342,7 +1362,7 @@ class WinMigrateWizard:
         )
         self.shred_hint = ttk.Label(
             page,
-            text="     Recommended: what the browser wrote is plaintext. The copy "
+            text="Recommended: what the browser wrote is plaintext. The copy "
             "inside the backup is encrypted.",
             style="Hint.TLabel",
         )
@@ -1414,7 +1434,7 @@ class WinMigrateWizard:
             ).pack(anchor="w")
             ttk.Label(
                 frame,
-                text=f"     Export page: {target.export_page or 'the browser password manager'}",
+                text=f"Export page: {target.export_page or 'the browser password manager'}",
                 style="Hint.TLabel",
             ).pack(anchor="w")
             buttons = ttk.Frame(frame, style="Page.TFrame")
@@ -1459,7 +1479,7 @@ class WinMigrateWizard:
     def _refresh_shred_box(self) -> None:
         if self.data.passwords_added:
             self.shred_check.pack(anchor="w", pady=(16, 0))
-            self.shred_hint.pack(anchor="w")
+            self.shred_hint.pack(anchor="w", padx=(theme.INDENT, 0))
         else:
             self.shred_check.pack_forget()
             self.shred_hint.pack_forget()
@@ -1792,13 +1812,13 @@ class WinMigrateWizard:
         ).pack(anchor="w", pady=(16, 0))
         ttk.Label(
             page,
-            text="     Reads the whole backup back and compares every file against "
+            text="Reads the whole backup back and compares every file against "
             "what was recorded. It takes about as long again as writing it, and it "
             "is what earns the right to wipe this machine.",
             style="Hint.TLabel",
             wraplength=620,
             justify="left",
-        ).pack(anchor="w")
+        ).pack(anchor="w", padx=(theme.INDENT, 0))
 
     def _page_confirm(self, page: Any) -> None:
         self.confirm_text = self.ttk.Label(
@@ -1879,7 +1899,11 @@ class WinMigrateWizard:
                 text=f"{marker}  {RAIL_LABELS[entries[index]]}",
                 style=theme.rail_style(index, current),
             )
-            label.pack(anchor="w", padx=16, pady=4)
+            # The same packing as when the rail was built. It used to differ, so
+            # a step hidden for one mode and shown again for the other came
+            # back sized to its words, and its highlight was half as wide as
+            # every other row's.
+            label.pack(fill="x", padx=10, pady=2)
 
     def _on_enter(self, step: Step) -> None:
         if step is Step.SOURCE:
@@ -2527,7 +2551,7 @@ class WinMigrateWizard:
         except Exception as exc:  # noqa: BLE001 -- a bad file is a message, not a crash
             self.bundle_summary.configure(text=f"This does not look like a backup: {exc}")
             return
-        parts = [f"Made {header.get('created_utc', 'at an unknown time')}"]
+        parts = [f"Made {humanize.when(header.get('created_utc'))}"]
         sidecar = restore_mod.load_sidecar(Path(path))
         if isinstance(sidecar, dict):
             source = sidecar.get("source") or {}
