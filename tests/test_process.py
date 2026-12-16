@@ -240,3 +240,38 @@ def test_the_console_runner_has_no_pipe_for_anything_to_hold():
 
     slow = process.run_visible(_python("import time; time.sleep(60)"), timeout=1)
     assert slow.error and "timed out" in slow.error
+
+
+def test_console_programs_are_started_without_a_window(monkeypatch):
+    """The window build has no console, so Windows gives every powershell.exe
+    the scan starts a new one: black windows flashing over the wizard. Each
+    way of running a captured command asks for no window at all."""
+    import subprocess
+
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    seen: list[int] = []
+
+    class Stop(Exception):
+        pass
+
+    def record(*_args, **kwargs):
+        seen.append(kwargs.get("creationflags", 0))
+        raise Stop
+
+    monkeypatch.setattr(subprocess, "run", record)
+    monkeypatch.setattr(subprocess, "Popen", record)
+    for call in (
+        lambda: process.run(["powershell.exe"]),
+        lambda: process.powershell("Get-Date"),
+        lambda: process.spawn(["explorer.exe"]),
+        lambda: process.stream(["winget"], lambda _line: None),
+    ):
+        with pytest.raises(Stop):
+            call()
+    assert seen == [0x08000000] * 4
+
+
+def test_no_window_flags_are_zero_off_windows(monkeypatch):
+    monkeypatch.setattr(process.sys, "platform", "linux")
+    assert process.no_window_flags() == 0

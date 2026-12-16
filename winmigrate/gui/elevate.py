@@ -398,3 +398,44 @@ def forward_arguments(
     if compression and compression != "auto":
         arguments += ["--compression", compression]
     return arguments
+
+
+def should_elevate_at_start(options: dict, token_type=None) -> bool:
+    """Ask for administrator rights before the window opens at all?
+
+    Yes for an administrator whose rights UAC is holding back, which is how
+    almost everybody runs Windows. For them "Yes" raises their own rights and
+    nothing else changes, so the right moment to ask is before there is a
+    window: the UAC prompt appears, then WinMigrate opens already elevated, the
+    way an installer or any other admin tool does. Asking later means closing
+    the window and opening a new one, which looks like the program crashed and
+    came back.
+
+    Not for a standard user. Their "Yes" means typing somebody else's password
+    and running as that person, which a restore must not do (see
+    :func:`elevation_switches_account`); they are asked later, only if the
+    backup wants a shadow copy. Not when already elevated or when this is the
+    copy that was just started elevated, so a refused prompt stays refused.
+    """
+    if not is_windows() or options.get("elevation_attempted"):
+        return False
+    if is_elevated():
+        return False
+    if token_type is None:
+        token_type = _elevation_type()
+    return token_type == _TOKEN_ELEVATION_TYPE_LIMITED
+
+
+def arguments_for(options: dict) -> list[str]:
+    """:func:`forward_arguments` for the options this window was opened with,
+    so whatever was on its command line survives the trip through UAC."""
+    return forward_arguments(
+        mode=options.get("mode") or "",
+        restore_as_admin=bool(options.get("restore_as_admin")),
+        profile_root=options.get("profile_root") or "",
+        files_only=bool(options.get("files_only")),
+        include_wifi=bool(options.get("include_wifi")),
+        include_software=options.get("include_software", True) is not False,
+        include_notepad=options.get("include_notepad", True) is not False,
+        compression=options.get("compression") or "auto",
+    )
