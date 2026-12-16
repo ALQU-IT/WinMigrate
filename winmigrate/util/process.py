@@ -13,11 +13,28 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import sys
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 120
+
+
+def no_window_flags() -> int:
+    """``creationflags`` that keep a console program from opening a window.
+
+    The window build has no console of its own, so every ``powershell.exe``,
+    ``reg.exe`` or ``winget`` it starts is given a brand new one by Windows: a
+    black window that flashes up over the wizard, sometimes dozens of them in a
+    row while the scan looks for files. The output is captured anyway, so the
+    window shows nothing anybody needs. ``CREATE_NO_WINDOW`` starts the program
+    with no console window at all; it has no effect on a program that opens a
+    window of its own, such as Explorer. Zero off Windows.
+    """
+    if sys.platform != "win32":
+        return 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 
 @dataclass(slots=True)
@@ -62,6 +79,7 @@ def run(
             timeout=timeout,
             input=input_text.encode("utf-8") if input_text is not None else None,
             check=False,
+            creationflags=no_window_flags(),
         )
     except FileNotFoundError:
         return CommandResult(command, None, error=f"{command[0]} not found on this machine")
@@ -154,6 +172,7 @@ def spawn(command: list[str]) -> str | None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
+            creationflags=no_window_flags(),
         )
     except FileNotFoundError:
         return f"{command[0]} not found on this machine"
@@ -228,6 +247,7 @@ def stream(
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             bufsize=0,
+            creationflags=no_window_flags(),
         )
     except FileNotFoundError:
         return CommandResult(command, None, error=f"{command[0]} not found on this machine")

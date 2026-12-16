@@ -209,17 +209,21 @@ made yourself** are reported and never re-created: a scheduled task is a command
 a computer runs unattended, and adding one quietly from a file it was handed is
 not something this tool does.
 
-Administrator rights are asked for twice, both times as a question and never
-as a requirement. Backing up asks because a shadow copy is what copies the
-files your browser and Outlook are holding open. Restoring asks on the first
-page, as a tick box — *Also install my programs* — because winget installs
-programs for the whole machine and cannot do that without permission. It is on
-the first page because agreeing restarts the program, and asking on the page
-that collects the backup's password would throw that password away with
-everything else typed there. Declining either one is not a failure: the files,
-the settings, the taskbar and the background all come back without it, and the
+Administrator rights are asked for once, as a question and never as a
+requirement. On an administrator account the UAC prompt comes before the window
+opens, so WinMigrate starts already elevated rather than closing and reopening
+partway through: a backup needs the rights for a shadow copy, which is what
+copies the files your browser and Outlook are holding open, and a restore needs
+them so winget can install programs for the whole machine. On a standard
+account, where saying yes means running as somebody else, nothing is asked at
+start: a backup asks when you continue past the first page, and the install
+step asks for the installer alone. Declining is not a failure: the files, the
+settings, the taskbar and the background all come back without it, and the
 software page says plainly what it cannot do rather than offering a button that
 will not work.
+
+The scan, the backup and the restore run their PowerShell, `reg` and winget
+commands with no console window, so nothing flashes up over the wizard.
 
 The window is meant to be the way this is used, so it behaves like a Windows
 program rather than a script: it declares itself DPI-aware (without which, on

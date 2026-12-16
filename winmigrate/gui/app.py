@@ -126,6 +126,16 @@ def run(options: dict | None = None) -> int:
     elevation restart. Returns a process exit code."""
     options = dict(options or {})
     scrub_tcl_environment()
+    # Administrator rights are asked for here, before anything is shown, so
+    # the window opens already elevated instead of closing and reopening
+    # halfway through the first page. Before the log too: the copy that hands
+    # over to the elevated one should not leave a log of its own behind.
+    elevation = ""
+    if elevate.should_elevate_at_start(options):
+        if elevate.relaunch_as_admin(elevate.arguments_for(options)):
+            return 0
+        options["elevation_attempted"] = True
+        elevation = elevate.last_problem or "administrator mode was not started"
     # Before the window, before tkinter: the failures worth having a log for
     # include the one where no window appears at all.
     if options.get("log_file"):
@@ -138,6 +148,9 @@ def run(options: dict | None = None) -> int:
         )
     if log_path is not None:
         options["log_path"] = str(log_path)
+    if elevation:
+        log.info("asked for administrator rights at start; continuing without "
+                 "them: %s", elevation)
     try:
         import tkinter as tk  # noqa: PLC0415
     except ImportError as exc:
