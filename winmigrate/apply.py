@@ -25,6 +25,7 @@ Every one of these follows the same rules:
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -810,6 +811,162 @@ def retry_startup(record: dict[str, Any], applied: list[Result], env=None) -> li
         len(changed), len(pending),
     )
     return changed
+
+
+#: Seconds between 1601-01-01, where a Windows FILETIME counts from, and 1970.
+FILETIME_EPOCH_OFFSET = 11_644_473_600
+
+
+def approval_bytes(on: bool, now: float | None = None) -> bytes:
+    """A StartupApproved value as Task Manager writes it.
+
+    Twelve bytes: 02 and zeros for on; 03, three zeros and the FILETIME it was
+    switched off for off. Windows only reads whether the first byte is odd, so
+    the time is the moment of the restore rather than the original one.
+    """
+    if on:
+        return b"\x02" + b"\x00" * 11
+    seconds = time.time() if now is None else now
+    stamp = int((seconds + FILETIME_EPOCH_OFFSET) * 10_000_000)
+    return b"\x03\x00\x00\x00" + stamp.to_bytes(8, "little")
+
+
+def apply_startup_choices(record: dict[str, Any], env=None) -> list[Result]:
+    """Put back which startup programs are switched on and which are off.
+
+    Written for every program, whether or not it is on this machine yet: a
+    switch with no program beside it does nothing, and one that is waiting when
+    the installer re-adds its Run entry is exactly what keeps a program the
+    user switched off from starting anyway. A switch that already says the same
+    thing is left alone, so it keeps its own date.
+
+    The user's own switches are one line in the report, the machine-wide ones
+    another (they need administrator rights), and each packaged app its own
+    line, because those are not listed anywhere else in the report. A packaged
+    app that is not installed yet is skipped and asked about again after the
+    install, like the Run entries: its switch lives under its package's key,
+    which only exists once the package does.
+    """
+    if env is None:  # pragma: no cover -- the live path
+        from .platform_win import Environment  # noqa: PLC0415
+
+        env = Environment.live()
+
+    from .scan.startup import (  # noqa: PLC0415
+        APPROVED_KEY,
+        APPROVED_LISTS,
+        PACKAGED_KEY,
+        PACKAGED_STATES,
+        is_switched_on,
+        package_title,
+    )
+
+    if not isinstance(record, dict):
+        return []
+    results: list[Result] = []
+
+    for hive, label in (("HKCU", "your startup programs"),
+                        ("HKLM", "startup programs for everyone on this PC")):
+        lists = record.get("user" if hive == "HKCU" else "machine")
+        if not isinstance(lists, dict):
+            continue
+        on = off = failed = 0
+        for list_name, switches in sorted(lists.items()):
+            if list_name not in APPROVED_LISTS or not isinstance(switches, dict):
+                continue
+            key = f"{APPROVED_KEY}\\{list_name}"
+            current = env.read_registry_key(hive, key) or {}
+            for name, wanted in sorted(switches.items()):
+                if not isinstance(name, str) or not name or not isinstance(wanted, bool):
+                    continue
+                present = current.get(name)
+                if isinstance(present, (bytes, bytearray)) and present \
+                        and is_switched_on(present) == wanted:
+                    written = True
+                else:
+                    try:
+                        written = env.write_registry_binary(hive, key, name, approval_bytes(wanted))
+                    except Exception:  # noqa: BLE001
+                        log.warning("could not write %s\\%s\\%s", hive, key, name, exc_info=True)
+                        written = False
+                if not written:
+                    failed += 1
+                elif wanted:
+                    on += 1
+                else:
+                    off += 1
+        if not (on or off or failed):
+            continue
+        summary = f"{on} on, {off} off"
+        if not failed:
+            results.append(Result("startup_switch", label, Outcome.APPLIED, summary))
+        elif hive == "HKLM" and not (on or off):
+            results.append(Result(
+                "startup_switch", label, Outcome.SKIPPED,
+                "needs administrator rights; switch them in Task Manager > Startup apps",
+            ))
+        else:
+            results.append(Result(
+                "startup_switch", label, Outcome.FAILED, f"{summary}, {failed} not written"
+            ))
+
+    packaged = record.get("packaged")
+    if isinstance(packaged, dict):
+        for family, tasks in sorted(packaged.items()):
+            if not isinstance(family, str) or not family or "\\" in family \
+                    or not isinstance(tasks, dict):
+                continue
+            title = package_title(family)
+            wanted = {
+                task: state for task, state in tasks.items()
+                if isinstance(task, str) and task and "\\" not in task
+                and isinstance(state, int) and not isinstance(state, bool)
+                and state in PACKAGED_STATES
+            }
+            if not wanted:
+                continue
+            words = "on" if any(state == 2 for state in wanted.values()) else "off"
+            if not env.registry_key_exists("HKCU", f"{PACKAGED_KEY}\\{family}"):
+                results.append(Result(
+                    "startup_app", title, Outcome.SKIPPED,
+                    f"not installed yet; switched {words} if the install brings it",
+                ))
+                continue
+            written = True
+            for task, state in sorted(wanted.items()):
+                try:
+                    written &= env.write_registry_dword(
+                        "HKCU", f"{PACKAGED_KEY}\\{family}\\{task}", "State", state
+                    )
+                except Exception:  # noqa: BLE001
+                    log.warning("could not switch %s %s", family, task, exc_info=True)
+                    written = False
+            results.append(Result(
+                "startup_app", title,
+                Outcome.APPLIED if written else Outcome.FAILED,
+                f"starts at login: {words}",
+            ))
+    return results
+
+
+def retry_startup_choices(record: dict[str, Any], applied: list[Result], env=None) -> list[Result]:
+    """The switches again, after the install.
+
+    Packaged apps skipped as not installed may be here now, and an installer
+    may have switched its own program back on. Returns only the lines whose
+    answer changed, like :func:`retry_startup`.
+    """
+    before = {
+        (result.kind, result.name): (result.outcome, result.detail) for result in applied
+        if result.kind in ("startup_switch", "startup_app")
+    }
+    if not before:
+        return []
+    fresh = apply_startup_choices(record, env)
+    return [
+        result for result in fresh
+        if before.get((result.kind, result.name)) != (result.outcome, result.detail)
+    ]
 
 
 def supersede(applied: list[Result], fresh: list[Result]) -> list[Result]:

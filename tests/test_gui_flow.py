@@ -2097,6 +2097,45 @@ def test_the_login_programs_are_put_back_once_the_install_has_run(
     assert rows == [("Firefox", apply_mod.Outcome.APPLIED)]
 
 
+def test_the_startup_switches_are_set_again_after_the_install(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    """A packaged app skipped as not installed is switched once it arrives."""
+    from winmigrate import apply as apply_mod
+    from winmigrate.util import process
+
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    _with_software(wizard, tmp_path, ["9NKSQGP7F2NH"])
+
+    record = {"packaged": {"5319275A.WhatsAppDesktop_x": {"Task": 1}}}
+    wizard.restore_report.manifest = {
+        "items": [{"id": "settings:startup_choices", "record": record}]
+    }
+    wizard.restore_report.applied = [
+        apply_mod.Result("startup_app", "WhatsAppDesktop", apply_mod.Outcome.SKIPPED, "not yet")
+    ]
+    asked: list[dict] = []
+
+    def fake_retry(rec, applied, env=None):
+        asked.append(rec)
+        return [apply_mod.Result(
+            "startup_app", "WhatsAppDesktop", apply_mod.Outcome.APPLIED, "starts at login: off"
+        )]
+
+    monkeypatch.setattr(apply_mod, "retry_startup_choices", fake_retry)
+    monkeypatch.setattr(
+        process, "stream",
+        lambda command, on_line, timeout=0, cancelled=None: process.CommandResult(command, 0, "ok"),
+    )
+
+    wizard._show(Step.INSTALLING)
+    assert pump(wizard, until=("installed", "install-failed")) == "installed"
+
+    assert asked == [record]
+    rows = [(r.name, r.outcome) for r in wizard.restore_report.applied if r.kind == "startup_app"]
+    assert rows == [("WhatsAppDesktop", apply_mod.Outcome.APPLIED)]
+
+
 def test_nothing_is_re_applied_when_the_install_did_not_run(
     monkeypatch, bundle: Path, tmp_path: Path
 ):

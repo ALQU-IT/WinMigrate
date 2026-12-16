@@ -37,6 +37,8 @@ COMPANY_APPS_FILE = "company-portal-apps.html"
 #: install can put them back once there are programs for them to start. Not a
 #: secret: the same record is in the plaintext listing beside every bundle.
 STARTUP_FILE = "startup-entries.json"
+#: Which startup programs are on or off, for the same second look.
+STARTUP_CHOICES_FILE = "startup-switches.json"
 
 WINGET_IMPORT_TIMEOUT = 7200
 
@@ -97,6 +99,11 @@ def write_artifacts(
     startup = _startup_record(manifest)
     if startup:
         (directory / STARTUP_FILE).write_text(json.dumps(startup, indent=2), encoding="utf-8")
+    choices = _record_by_id(manifest, "settings:startup_choices")
+    if choices:
+        (directory / STARTUP_CHOICES_FILE).write_text(
+            json.dumps(choices, indent=2), encoding="utf-8"
+        )
 
     if software:
         export = software.get("winget_export")
@@ -453,6 +460,15 @@ def _startup_record(manifest: dict[str, Any]) -> dict[str, Any] | None:
             if isinstance(record, dict) and isinstance(record.get("entries"), dict) \
                     and record["entries"]:
                 return record
+    return None
+
+
+def _record_by_id(manifest: dict[str, Any], item_id: str) -> dict[str, Any] | None:
+    """One item's record, if the bundle has that item with a record."""
+    for item in _as_list(manifest.get("items")):
+        if isinstance(item, dict) and item.get("id") == item_id:
+            record = item.get("record")
+            return record if isinstance(record, dict) and record else None
     return None
 
 

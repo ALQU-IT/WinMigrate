@@ -926,22 +926,19 @@ def _put_back_login_programs(directory: Path, console: Console) -> None:
     from . import reinstall as reinstall_mod
     from . import restore as restore_mod
 
-    path = directory / reinstall_mod.STARTUP_FILE
-    if not path.is_file():
-        return
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        console.print(f"[yellow]Could not read {path.name}: {exc}[/yellow]")
-        return
-    if not isinstance(record, dict):
-        return
     # The install folder sits in the profile it was restored into, so its
     # parent names whose login programs these are -- which is not the account
     # running this when it was started with an administrator's password.
-    results = apply_mod.apply_startup(
-        record, restore_mod.settings_environment(directory.parent)
-    )
+    env = restore_mod.settings_environment(directory.parent)
+    results = []
+    record = _read_json_record(directory / reinstall_mod.STARTUP_FILE, console)
+    if record is not None:
+        results.extend(apply_mod.apply_startup(record, env))
+    # The on/off switches again: packaged apps this install brought, and any
+    # program an installer switched back on.
+    choices = _read_json_record(directory / reinstall_mod.STARTUP_CHOICES_FILE, console)
+    if choices is not None:
+        results.extend(apply_mod.apply_startup_choices(choices, env))
     if not results:
         return
     console.print("\n[bold]Programs that start when you log in[/bold]")
@@ -951,6 +948,18 @@ def _put_back_login_programs(directory: Path, console: Console) -> None:
         )
         detail = f" -- {result.detail}" if result.detail else ""
         console.print(f"  {mark}  {result.name}{detail}")
+
+
+def _read_json_record(path: Path, console: Console) -> dict | None:
+    """A JSON object from the install folder, or None if absent or unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        console.print(f"[yellow]Could not read {path.name}: {exc}[/yellow]")
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def _install_apps(

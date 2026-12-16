@@ -568,6 +568,10 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
                 )
         if "settings:startup_run" in records:
             report.applied.extend(apply_mod.apply_startup(records["settings:startup_run"], env=env))
+        if "settings:startup_choices" in records:
+            report.applied.extend(
+                apply_mod.apply_startup_choices(records["settings:startup_choices"], env=env)
+            )
         if "settings:personalization" in records:
             report.applied.extend(
                 apply_mod.apply_personalization(records["settings:personalization"], env=env)

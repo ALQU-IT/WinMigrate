@@ -111,7 +111,7 @@ winmigrate/
     personalization.py  how Windows looks and responds, by named registry value
     wallpaper.py     the desktop background, Spotlight included
     shell.py         the taskbar, desktop icon positions and the Start menu
-    startup.py       the Startup folder and the per-user Run key
+    startup.py       the Startup folder, the per-user Run key, and the on/off switches
     appdata.py       the named AppData locations (mail, templates, Quick Access)
     associations.py  which program opens which file, and the default browser
                      (recorded, never set: defaults.py compares on the new PC
