@@ -3340,13 +3340,21 @@ class WinMigrateWizard:
         # that are still not here reports the same thirteen skips twice.
         if result is None or not result.installed_any or report is None:
             return
+        env = getattr(report, "settings_env", None)
         record = self._manifest_record("settings:startup_run")
-        if not record:
-            return
-        applied = getattr(report, "applied", []) or []
-        fresh = apply_mod.retry_startup(record, applied, env=getattr(report, "settings_env", None))
-        if fresh:
-            report.applied = apply_mod.supersede(applied, fresh)
+        if record:
+            applied = getattr(report, "applied", []) or []
+            fresh = apply_mod.retry_startup(record, applied, env=env)
+            if fresh:
+                report.applied = apply_mod.supersede(applied, fresh)
+        # Then the on/off switches: packaged apps that just arrived, and any
+        # program an installer switched back on.
+        choices = self._manifest_record("settings:startup_choices")
+        if choices:
+            applied = getattr(report, "applied", []) or []
+            fresh = apply_mod.retry_startup_choices(choices, applied, env=env)
+            if fresh:
+                report.applied = apply_mod.supersede(applied, fresh)
 
     def _restore_windhawk_after_install(self) -> None:
         """Hand the Windhawk backup to Windhawk, now that it is installed.

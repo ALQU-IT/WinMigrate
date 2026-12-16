@@ -581,6 +581,43 @@ def test_the_command_line_install_puts_the_login_programs_back_afterwards(
     assert order == ["install", ("startup", record)]
 
 
+def test_the_startup_switches_wait_and_are_put_back_after_the_install(
+    tmp_path: Path, monkeypatch
+):
+    """Packaged apps can only be switched once installed, and an installer may
+    switch its own program back on, so the command-line install sets them again."""
+    from winmigrate import apply as apply_mod
+    from winmigrate.cli import main
+
+    choices = {"user": {"Run": {"Discord": False}}, "machine": {}, "packaged": {}}
+    manifest = manifest_with(("software", SOFTWARE_RECORD))
+    manifest["items"].append({
+        "id": "settings:startup_choices", "category": "startup", "kind": "record",
+        "record": choices,
+    })
+    artifacts = reinstall.write_artifacts(manifest, tmp_path)
+    directory = artifacts.directory
+    assert json.loads(
+        (directory / reinstall.STARTUP_CHOICES_FILE).read_text(encoding="utf-8")
+    ) == choices
+
+    (directory / reinstall.WINGET_IMPORT_FILE).write_text(
+        json.dumps({"Sources": [{"Packages": [{"PackageIdentifier": "Discord.Discord"}]}]}),
+        encoding="utf-8",
+    )
+    order: list = []
+    monkeypatch.setattr(
+        reinstall, "install_packages", lambda wanted, **k: order.append("install") or [],
+    )
+    monkeypatch.setattr(
+        apply_mod, "apply_startup_choices",
+        lambda rec, env=None: order.append(("switches", rec)) or [],
+    )
+
+    assert main(["reinstall", str(directory), "--apps", "--yes"]) == 0
+    assert order == ["install", ("switches", choices)]
+
+
 # --- one package at a time ---------------------------------------------------
 LOCATION_REQUIRED = 0x8A15005F
 

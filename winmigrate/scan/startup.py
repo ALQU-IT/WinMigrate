@@ -35,7 +35,7 @@ from ..models import (
     RestoreStrategy,
     Severity,
 )
-from ..platform_win import HKCU, Environment
+from ..platform_win import HKCU, HKLM, Environment
 from ..util import paths as pathutil
 
 log = logging.getLogger(__name__)
@@ -56,6 +56,9 @@ def scan_startup(env: Environment):
     entries = _run_entries(env)
     if entries is not None:
         items.append(entries)
+    choices = _startup_choices(env)
+    if choices is not None:
+        items.append(choices)
     return items, []
 
 
@@ -186,3 +189,108 @@ def executable_of(command: str) -> str:
     if match:
         return match.group(1)
     return words[0]
+
+
+# --- which of them are switched on -----------------------------------------
+#: Where Task Manager's Startup apps page keeps each on/off switch for the Run
+#: key and the Startup folder. A program is listed in Run or in the folder; its
+#: switch is kept here, under the same name, as a binary value whose first byte
+#: is even when it is on and odd when it is off (Windows writes 02 and 03, the
+#: off ones followed by when they were switched off). No value means on.
+APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+#: The lists under it: the Run key, its 32-bit twin, and the Startup folder.
+APPROVED_LISTS = ("Run", "Run32", "StartupFolder")
+
+#: Where a Store or packaged app's startup task keeps its switch, one key per
+#: package and one below that per task, as a DWORD named State.
+PACKAGED_KEY = (
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+    r"\CurrentVersion\AppModel\SystemAppData"
+)
+#: StartupTaskState: 0 off, 1 switched off by the user, 2 on. 3 and 4 are set by
+#: an administrator's policy, which belongs to that machine and is not carried.
+PACKAGED_STATES = (0, 1, 2)
+
+
+def _startup_choices(env: Environment) -> Item | None:
+    """Which of the startup programs are switched on and which are off.
+
+    The list in Task Manager's Startup apps page is two things: the programs
+    (the Run key, the Startup folder, packaged apps' startup tasks), and a
+    switch beside each. The programs travel above, or come back with their
+    installer. The switches are the user's own choices -- this one, not that
+    one -- and without them a restored machine starts everything the old one
+    had been told not to, because an installer re-adds its Run entry switched
+    on.
+
+    Machine-wide switches (HKLM) are carried too, because the page shows those
+    programs alongside the user's own and the user switched them off the same
+    way. Putting them back needs administrator rights.
+    """
+    user = _approved(env, HKCU)
+    machine = _approved(env, HKLM)
+    packaged = _packaged_tasks(env)
+    if not (user or machine or packaged):
+        return None
+    switches = [
+        on
+        for lists in (user, machine)
+        for names in lists.values()
+        for on in names.values()
+    ] + [state == 2 for tasks in packaged.values() for state in tasks.values()]
+    off = sum(1 for on in switches if not on)
+    return Item(
+        id="settings:startup_choices",
+        category=Category.STARTUP,
+        kind=Kind.RECORD,
+        title=f"Which startup programs are on or off ({len(switches) - off} on, {off} off)",
+        record={"user": user, "machine": machine, "packaged": packaged},
+        record_public=True,
+        restore=RestoreSpec(
+            target=f"HKCU\\{APPROVED_KEY}",
+            strategy=RestoreStrategy.MERGE,
+            notes=["The on/off switches from Task Manager's Startup apps page."],
+        ),
+    )
+
+
+def _approved(env: Environment, hive: str) -> dict[str, dict[str, bool]]:
+    """Each list's switches under one hive: ``{list: {name: on}}``."""
+    found: dict[str, dict[str, bool]] = {}
+    for name in APPROVED_LISTS:
+        values = env.read_registry_key(hive, f"{APPROVED_KEY}\\{name}") or {}
+        switches = {
+            entry: is_switched_on(value)
+            for entry, value in sorted(values.items())
+            if isinstance(entry, str) and entry and isinstance(value, (bytes, bytearray))
+            and len(value) > 0
+        }
+        if switches:
+            found[name] = switches
+    return found
+
+
+def is_switched_on(value: bytes) -> bool:
+    """A StartupApproved value's answer: an even first byte is on."""
+    return bool(value) and value[0] % 2 == 0
+
+
+def _packaged_tasks(env: Environment) -> dict[str, dict[str, int]]:
+    """Packaged apps' startup tasks: ``{package family: {task id: state}}``."""
+    found: dict[str, dict[str, int]] = {}
+    for package in env.registry_subkeys(HKCU, PACKAGED_KEY):
+        tasks: dict[str, int] = {}
+        for task in env.registry_subkeys(HKCU, f"{PACKAGED_KEY}\\{package}"):
+            state = env.read_registry_value(HKCU, f"{PACKAGED_KEY}\\{package}\\{task}", "State")
+            if isinstance(state, int) and not isinstance(state, bool) and state in PACKAGED_STATES:
+                tasks[task] = state
+        if tasks:
+            found[package] = dict(sorted(tasks.items()))
+    return dict(sorted(found.items()))
+
+
+def package_title(family: str) -> str:
+    """A readable name for a package family: ``5319275A.WhatsAppDesktop_cv1g..``
+    reads as ``WhatsAppDesktop``. Only for the report; nothing is keyed on it."""
+    name = family.split("_", 1)[0]
+    return name.split(".", 1)[1] if "." in name else name

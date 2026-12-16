@@ -262,3 +262,150 @@ def test_an_entry_that_names_a_folder_is_not_a_program_that_is_here(tmp_path: Pa
     env = env_with(tmp_path)
     (result,) = apply_mod.apply_startup({"entries": {"Odd": f'"{folder}" --go'}}, env)
     assert result.outcome is Outcome.SKIPPED
+
+
+# --- which of them are on or off --------------------------------------------
+APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+PACKAGED = (
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+    r"\CurrentVersion\AppModel\SystemAppData"
+)
+ON = b"\x02" + b"\x00" * 11
+OFF = b"\x03\x00\x00\x00" + b"\x11" * 8
+
+
+def a_machine_with_switches(root: Path) -> Environment:
+    """Task Manager's Startup apps page, as the registry keeps it."""
+    return env_with(root, {
+        f"HKCU\\{APPROVED}\\Run": {"Discord": ON, "Voicemod": OFF},
+        f"HKCU\\{APPROVED}\\StartupFolder": {"Old Tool.lnk": OFF},
+        f"HKLM\\{APPROVED}\\Run": {"iCUE": OFF, "SecurityHealth": ON},
+        f"HKCU\\{PACKAGED}\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm\\WhatsAppStartupTask": {
+            "State": 1,
+        },
+        f"HKCU\\{PACKAGED}\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\StartTerminalOnLoginTask": {
+            "State": 2,
+        },
+        # Set by an administrator's policy: that machine's, not the user's.
+        f"HKCU\\{PACKAGED}\\Contoso.Agent_abc\\AgentTask": {"State": 4},
+        # A package with no startup task at all.
+        f"HKCU\\{PACKAGED}\\Some.App_xyz\\Schemas": {"PackageFullName": "x"},
+    })
+
+
+def test_the_on_and_off_switches_are_backed_up(tmp_path: Path):
+    """An installer re-adds its Run entry switched on, so without the switches
+    a restored machine starts everything the old one had been told not to."""
+    items, _ = startup.scan_startup(a_machine_with_switches(tmp_path))
+    (item,) = [i for i in items if i.id == "settings:startup_choices"]
+
+    assert item.kind is Kind.RECORD
+    assert item.record == {
+        "user": {
+            "Run": {"Discord": True, "Voicemod": False},
+            "StartupFolder": {"Old Tool.lnk": False},
+        },
+        "machine": {"Run": {"SecurityHealth": True, "iCUE": False}},
+        "packaged": {
+            "5319275A.WhatsAppDesktop_cv1g1gvanyjgm": {"WhatsAppStartupTask": 1},
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe": {"StartTerminalOnLoginTask": 2},
+        },
+    }
+    assert "3 on, 4 off" in item.title
+
+
+def test_no_switches_is_no_item(tmp_path: Path):
+    items, _ = startup.scan_startup(env_with(tmp_path))
+    assert not [i for i in items if i.id == "settings:startup_choices"]
+
+
+def test_the_switches_are_put_back_as_task_manager_writes_them(tmp_path: Path):
+    source = a_machine_with_switches(tmp_path / "old")
+    items, _ = startup.scan_startup(source)
+    (item,) = [i for i in items if i.id == "settings:startup_choices"]
+    # The new machine has Terminal installed already, WhatsApp not yet, and an
+    # installer has just switched Voicemod on again.
+    target = env_with(tmp_path / "new", {
+        f"HKCU\\{APPROVED}\\Run": {"Voicemod": ON},
+        f"HKCU\\{PACKAGED}\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\Schemas": {},
+    })
+
+    results = apply_mod.apply_startup_choices(item.record, target)
+
+    run = target.registry[f"HKCU\\{APPROVED}\\Run"]
+    assert startup.is_switched_on(run["Discord"])
+    assert not startup.is_switched_on(run["Voicemod"]), "the installer's 'on' won"
+    assert len(run["Voicemod"]) == 12
+    assert not startup.is_switched_on(
+        target.registry[f"HKCU\\{APPROVED}\\StartupFolder"]["Old Tool.lnk"]
+    )
+    assert not startup.is_switched_on(target.registry[f"HKLM\\{APPROVED}\\Run"]["iCUE"])
+    terminal = f"HKCU\\{PACKAGED}\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\StartTerminalOnLoginTask"
+    assert target.registry[terminal] == {"State": 2}
+
+    named = {(r.kind, r.name): r.outcome for r in results}
+    assert named == {
+        ("startup_switch", "your startup programs"): Outcome.APPLIED,
+        ("startup_switch", "startup programs for everyone on this PC"): Outcome.APPLIED,
+        ("startup_app", "WindowsTerminal"): Outcome.APPLIED,
+        ("startup_app", "WhatsAppDesktop"): Outcome.SKIPPED,
+    }
+
+
+def test_a_switch_that_already_agrees_keeps_its_own_bytes(tmp_path: Path):
+    """Including the date it was switched off."""
+    target = env_with(tmp_path, {f"HKCU\\{APPROVED}\\Run": {"Voicemod": OFF}})
+    apply_mod.apply_startup_choices({"user": {"Run": {"Voicemod": False}}}, target)
+    assert target.registry[f"HKCU\\{APPROVED}\\Run"]["Voicemod"] == OFF
+
+
+def test_machine_switches_without_administrator_rights_are_skipped(tmp_path: Path, monkeypatch):
+    target = env_with(tmp_path)
+    real = Environment.write_registry_binary
+    monkeypatch.setattr(
+        Environment, "write_registry_binary",
+        lambda self, hive, *rest: False if hive == "HKLM" else real(self, hive, *rest),
+    )
+    results = apply_mod.apply_startup_choices(
+        {"user": {"Run": {"A": True}}, "machine": {"Run": {"B": False}}}, target
+    )
+    outcomes = {r.name: r.outcome for r in results}
+    assert outcomes == {
+        "your startup programs": Outcome.APPLIED,
+        "startup programs for everyone on this PC": Outcome.SKIPPED,
+    }
+
+
+def test_a_packaged_app_is_switched_once_the_install_brings_it(tmp_path: Path):
+    record = {"packaged": {"5319275A.WhatsAppDesktop_cv1g1gvanyjgm": {"WhatsAppStartupTask": 1}}}
+    target = env_with(tmp_path)
+    first = apply_mod.apply_startup_choices(record, target)
+    assert [r.outcome for r in first] == [Outcome.SKIPPED]
+
+    # Nothing arrived: nothing new to say.
+    assert apply_mod.retry_startup_choices(record, first, target) == []
+
+    target.registry[f"HKCU\\{PACKAGED}\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm\\Schemas"] = {}
+    fresh = apply_mod.retry_startup_choices(record, first, target)
+
+    assert [(r.name, r.outcome, r.detail) for r in fresh] == [
+        ("WhatsAppDesktop", Outcome.APPLIED, "starts at login: off")
+    ]
+    task = f"HKCU\\{PACKAGED}\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm\\WhatsAppStartupTask"
+    assert target.registry[task] == {"State": 1}
+
+
+def test_a_switch_record_that_is_not_one_does_nothing(tmp_path: Path):
+    target = env_with(tmp_path)
+    assert apply_mod.apply_startup_choices({}, target) == []
+    assert apply_mod.apply_startup_choices(
+        {"user": "x", "machine": {"Run": {"A": "yes"}}, "packaged": {"a\\b": {"t": 2}}}, target
+    ) == []
+    assert target.registry == {}
+
+
+def test_an_off_switch_is_twelve_bytes_with_a_date():
+    value = apply_mod.approval_bytes(False, now=0)
+    assert value[:4] == b"\x03\x00\x00\x00"
+    assert int.from_bytes(value[4:], "little") == 11_644_473_600 * 10_000_000
+    assert apply_mod.approval_bytes(True) == ON
