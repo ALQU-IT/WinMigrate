@@ -100,7 +100,7 @@ can refer back to a preview.
 | `kind` | `tree` (directory), `file`, `record` (structured data living in the manifest itself, e.g. an app inventory), `report` (captured for reporting only; restores nothing). |
 | `action` | `capture`, `skip`, or `manual` (only the user can do it). |
 | `sensitivity` | `normal` or `secret`. Secret items exist only in the encrypted payload. |
-| `skip_reason` | Why it is not captured: `synced`, `excluded`, `regenerable`, `cloud_placeholder`, `empty`, `unreadable`, `not_present`, `reparse_point`, `files_only_mode`. |
+| `skip_reason` | Why it is not captured: `synced`, `excluded`, `regenerable`, `cloud_placeholder`, `empty`, `unreadable`, `not_present`, `reparse_point`, `files_only_mode`, `deselected` (unticked in the window), `optional` (found and offered, but left out unless chosen: see `--all-app-settings`). |
 | `source_path` | Where it came from. |
 | `archive_path` | Where it lives inside the payload, POSIX separators, so a bundle written on one machine reads identically on another. |
 | `size_bytes`, `file_count` | What will actually be captured — never including anything in `skipped`. |

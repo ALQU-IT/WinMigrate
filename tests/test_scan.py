@@ -63,8 +63,9 @@ def test_synced_folder_is_reported_once_and_not_double_counted(profile: Path, en
     assert onedrive.action is Action.SKIP
     assert onedrive.size_bytes == 10_000  # both files under OneDrive/, counted once
     totals = result.totals()
-    # 90,000 regenerable + 10 junk + 7 junk + 10,000 synced
-    assert totals.skipped_bytes == 100_017
+    # 90,000 regenerable + 10 junk + 7 junk + 10,000 synced, + 42 in an
+    # AppData folder no installed program claims, offered rather than taken
+    assert totals.skipped_bytes == 100_059
     assert totals.capture_bytes == 5500 + 50 + 120_000 + 400
 
 
@@ -131,8 +132,9 @@ def test_fast_scan_skips_measuring_what_it_will_not_capture(profile: Path, env: 
     regenerable = next(g for g in documents.skipped if g.reason is SkipReason.REGENERABLE)
     assert regenerable.bytes == 0
     assert item(result, "sync:onedrive:0").size_bytes == 0
-    # the two junk files were stat'd during the walk, so they cost nothing to count
-    assert result.totals().skipped_bytes == 17
+    # the two junk files were stat'd during the walk, so they cost nothing to
+    # count; the 42 are the AppData folder offered rather than taken
+    assert result.totals().skipped_bytes == 17 + 42
 
 
 def test_missing_profile_root_is_an_error_note_not_a_crash(tmp_path: Path):
@@ -144,7 +146,12 @@ def test_missing_profile_root_is_an_error_note_not_a_crash(tmp_path: Path):
 
 def test_all_items_are_user_files_in_phase_one(profile: Path, env: Environment):
     result = scan(profile, env)
-    assert {entry.category for entry in result.items} == {Category.USER_FILES}
+    # Besides user files, only the AppData folder no installed program
+    # claims -- offered, not taken.
+    others = [entry for entry in result.items if entry.category is not Category.USER_FILES]
+    assert [(entry.id, entry.skip_reason) for entry in others] == [
+        ("appdata:found:roaming:app", SkipReason.OPTIONAL)
+    ]
 
 
 def test_an_empty_unattributed_sync_folder_produces_no_sign_in_followup(tmp_path: Path):

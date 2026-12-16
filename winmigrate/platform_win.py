@@ -258,6 +258,85 @@ class Environment:
             log.warning("could not write %s\\%s\\%s: %s", hive, key, name, exc)
             return False
 
+    def read_registry_typed(self, hive: str, key: str) -> dict[str, tuple[str, Any]] | None:
+        """Every value under a key with its type, or ``None`` if the key is absent.
+
+        Types are ``sz``, ``expand_sz``, ``multi_sz``, ``dword``, ``qword`` and
+        ``binary``; anything else (``REG_NONE``, resource lists) is left out.
+        For carrying a program's settings whole, where writing a number back
+        as text -- or a 64-bit number as 32 -- is a setting that silently stops
+        working. A fixture has no types, so they are read off the values.
+        """
+        if self.registry is not None:
+            values = self.registry.get(f"{hive}\\{key}")
+            if values is None:
+                return None
+            typed: dict[str, tuple[str, Any]] = {}
+            for name, value in values.items():
+                kind = _kind_of(value)
+                if kind is not None:
+                    typed[name] = (kind, value)
+            return typed
+        if not self.is_windows or self._unreachable(hive):
+            return None
+        import winreg  # noqa: PLC0415 -- Windows-only import
+
+        names = {
+            winreg.REG_SZ: "sz",
+            winreg.REG_EXPAND_SZ: "expand_sz",
+            winreg.REG_MULTI_SZ: "multi_sz",
+            winreg.REG_DWORD: "dword",
+            winreg.REG_QWORD: "qword",
+            winreg.REG_BINARY: "binary",
+        }
+        try:
+            with winreg.OpenKey(*self._where(hive, key)) as handle:
+                _, value_count, _ = winreg.QueryInfoKey(handle)
+                typed = {}
+                for index in range(value_count):
+                    try:
+                        name, value, kind = winreg.EnumValue(handle, index)
+                    except OSError:
+                        continue
+                    if kind in names:
+                        typed[name] = (names[kind], value)
+                return typed
+        except OSError:
+            return None
+
+    def write_registry_typed(self, hive: str, key: str, name: str, kind: str, value: Any) -> bool:
+        """Write one value of a named type (see :meth:`read_registry_typed`).
+
+        The general form of the narrow writes above, for putting back a
+        program's own settings exactly as they were read. True when written.
+        """
+        if kind not in REGISTRY_KINDS:
+            return False
+        if self.registry is not None:
+            self.registry.setdefault(f"{hive}\\{key}", {})[name] = value
+            return True
+        if not self.is_windows or self._unreachable(hive):
+            return False
+        import winreg  # noqa: PLC0415 -- Windows-only import
+
+        types = {
+            "sz": winreg.REG_SZ,
+            "expand_sz": winreg.REG_EXPAND_SZ,
+            "multi_sz": winreg.REG_MULTI_SZ,
+            "dword": winreg.REG_DWORD,
+            "qword": winreg.REG_QWORD,
+            "binary": winreg.REG_BINARY,
+        }
+        try:
+            with winreg.CreateKeyEx(
+                *self._where(hive, key), 0, winreg.KEY_SET_VALUE
+            ) as handle:
+                winreg.SetValueEx(handle, name, 0, types[kind], value)
+            return True
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("could not write %s\\%s\\%s: %s", hive, key, name, exc)
+            return False
+
     def registry_subkeys(self, hive: str, key: str) -> list[str]:
         """List subkey names, empty when the key does not exist."""
         if self.registry is not None:
@@ -428,6 +507,25 @@ class Environment:
 
 
 _EXPOSED = False
+
+
+#: The registry value types a program's settings are carried with.
+REGISTRY_KINDS = ("sz", "expand_sz", "multi_sz", "dword", "qword", "binary")
+
+
+def _kind_of(value: Any) -> str | None:
+    """A fixture value's registry type, read off its Python type."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return "dword" if 0 <= value < 2**32 else "qword" if 0 <= value < 2**64 else None
+    if isinstance(value, str):
+        return "sz"
+    if isinstance(value, (bytes, bytearray)):
+        return "binary"
+    if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+        return "multi_sz"
+    return None
 
 
 def expose_cloud_placeholders(env: "Environment") -> None:

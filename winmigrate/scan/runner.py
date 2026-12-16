@@ -13,7 +13,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from ..config import PROFILE_DIRS_NOT_USER_DATA, ScanConfig, looks_like_cloud_folder
+from ..config import (
+    PROFILE_DIRS_NOT_USER_DATA,
+    ScanConfig,
+    config_for_item,
+    looks_like_cloud_folder,
+)
 from ..manifest import detect_source_machine
 from ..models import (
     Action,
@@ -128,6 +133,8 @@ def run_scan(
     _scan_credentials(env, result, config, progress)
     _scan_associations(env, result, progress)
     _scan_tasks(env, result, progress)
+    # Last: it takes what nothing above already carries.
+    _scan_found_app_settings(env, result, config, progress)
     _note_long_paths(result, long_paths)
 
     result.duration_seconds = time.monotonic() - started
@@ -736,7 +743,9 @@ def _measure_capture_items(items: list[Item], config: ScanConfig, env: Environme
             continue
         source = Path(item.source_path)
         if item.kind is Kind.TREE:
-            measurement = measure_tree(source, config, env, relative_base=env.profile_root)
+            measurement = measure_tree(
+                source, config_for_item(config, item), env, relative_base=env.profile_root
+            )
             item.size_bytes = measurement.size_bytes
             item.file_count = measurement.file_count
             item.compressible_bytes = measurement.compressible_bytes
@@ -860,6 +869,45 @@ def _scan_app_data(
     _measure_capture_items(items, config, env)
     result.items.extend(items)
     result.followups.extend(followups)
+
+
+def _scan_found_app_settings(
+    env: Environment, result: ScanResult, config: ScanConfig,
+    progress: ProgressCallback | None,
+) -> None:
+    """Settings of programs no table names: AppData folders and registry keys.
+
+    After everything else, because what it takes is what nothing else in the
+    plan carries, and matched against the software inventory taken earlier.
+    """
+    from . import appdiscovery, appregistry  # noqa: PLC0415 -- optional stage
+
+    programs = appdiscovery.programs_from(result.items)
+    _emit(progress, "Looking for other programs' settings")
+    claimed = [
+        item.source_path for item in result.items
+        if item.source_path and item.kind in (Kind.TREE, Kind.FILE)
+    ]
+    try:
+        items, notes = appdiscovery.scan_discovered(env, config, claimed, programs)
+    except Exception:  # noqa: BLE001 -- an optional stage must not cost the scan
+        log.warning("looking for program settings failed", exc_info=True)
+        items, notes = [], []
+    result.items.extend(items)
+    result.notes.extend(notes)
+    _emit(progress, "Reading programs' registry settings")
+    try:
+        items, notes = appregistry.scan_registry(env, config, programs)
+    except Exception:  # noqa: BLE001
+        log.warning("reading program registry settings failed", exc_info=True)
+        items, notes = [], []
+    result.items.extend(items)
+    result.notes.extend(notes)
+    log.info(
+        "program settings found: %d folder(s), %d registry key(s)",
+        sum(1 for i in result.items if i.id.startswith("appdata:found:")),
+        sum(1 for i in result.items if i.id.startswith(appregistry.ID_PREFIX)),
+    )
 
 
 def _scan_windhawk(
