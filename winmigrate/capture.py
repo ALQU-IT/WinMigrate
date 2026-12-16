@@ -34,7 +34,7 @@ from . import __version__
 from . import bundle as bundle_mod
 from . import compression as compression_mod
 from . import crypto, keepawake, manifest as manifest_mod, vss
-from .config import ScanConfig
+from .config import ScanConfig, config_for_item
 from .errors import WinMigrateError
 from .models import Action, Item, Kind, Note, ScanResult, Severity, utcnow
 from .platform_win import Environment, expose_cloud_placeholders
@@ -526,7 +526,10 @@ def _tree_files(item: Item, root: Path, config: ScanConfig, env: Environment, sc
         from .scan import unsynced as unsynced_mod  # noqa: PLC0415
 
         return unsynced_mod.walk_unsynced(root, env, config)
-    return walk_tree(root, config, env, scan.sync_roots, relative_base=env.profile_root)
+    return walk_tree(
+        root, config_for_item(config, item), env, scan.sync_roots,
+        relative_base=env.profile_root,
+    )
 
 
 def _add_wifi_profiles(scan: ScanResult, env) -> None:  # pragma: no cover - Windows only

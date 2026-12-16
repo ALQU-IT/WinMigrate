@@ -54,6 +54,8 @@ def rows_for(scan: ScanResult) -> list[Row]:
         if item.kind not in SELECTABLE_KINDS:
             continue
         capturable = item.action is Action.CAPTURE
+        # Found and offered: choosable, but unticked until somebody ticks it.
+        offered = item.action is Action.SKIP and item.skip_reason is SkipReason.OPTIONAL
         rows.append(
             Row(
                 item_id=item.id,
@@ -62,7 +64,7 @@ def rows_for(scan: ScanResult) -> list[Row]:
                 size_bytes=item.size_bytes,
                 file_count=item.file_count,
                 secret=item.is_secret,
-                selectable=capturable,
+                selectable=capturable or offered,
                 selected=capturable,
                 reason="" if capturable else _reason(item),
             )
@@ -84,11 +86,15 @@ def _reason(item: Item) -> str:
         SkipReason.CLOUD_PLACEHOLDER: "online-only",
         SkipReason.REPARSE_POINT: "a junction or symlink",
         SkipReason.DESELECTED: "you unticked it",
+        SkipReason.OPTIONAL: "found; tick to take it",
     }.get(item.skip_reason, item.skip_reason.value.replace("_", " "))
 
 
 def apply(scan: ScanResult, selected_ids: set[str]) -> ScanResult:
     """Mark everything selectable and unticked as skipped. Mutates ``scan``.
+
+    The other way round for what the scan only offered (skip reason
+    ``optional``): ticked, it is captured; left unticked, it stays as it was.
 
     Items the scan already decided against are left exactly as they are: their
     existing skip reason is the true one and overwriting it with "deselected"
@@ -96,6 +102,12 @@ def apply(scan: ScanResult, selected_ids: set[str]) -> ScanResult:
     """
     for item in scan.items:
         if item.kind not in SELECTABLE_KINDS:
+            continue
+        if item.action is Action.SKIP and item.skip_reason is SkipReason.OPTIONAL:
+            # Offered unticked; ticking it is what takes it.
+            if item.id in selected_ids:
+                item.action = Action.CAPTURE
+                item.skip_reason = None
             continue
         if item.action is not Action.CAPTURE:
             continue

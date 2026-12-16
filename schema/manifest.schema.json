@@ -277,7 +277,8 @@
             "not_present",
             "reparse_point",
             "files_only_mode",
-            "deselected"
+            "deselected",
+            "optional"
           ]
         },
         "source_path": {

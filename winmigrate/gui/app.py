@@ -2223,7 +2223,8 @@ class WinMigrateWizard:
         for row in sorted(self.data.rows, key=lambda r: not r.selectable):
             if row.selectable:
                 mark = TICKED if row.item_id in self.data.selected else UNTICKED
-                note = "encrypted only" if row.secret else ""
+                # An offered row says why it is not ticked yet.
+                note = "encrypted only" if row.secret else row.reason
                 tags = ("secret",) if row.secret else ()
             else:
                 mark, note, tags = BLOCKED, row.reason, ("blocked",)
