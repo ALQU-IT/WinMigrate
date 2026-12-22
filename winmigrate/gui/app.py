@@ -798,7 +798,7 @@ class WinMigrateWizard:
                 Mode.BACKUP.value,
                 "Back up this machine",
                 "Look through this profile and copy what you choose into one "
-                "encrypted file. Nothing on this machine is changed.",
+                "encrypted file. Your files and settings stay as they are.",
             ),
             (
                 Mode.RESTORE.value,
