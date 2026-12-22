@@ -607,20 +607,24 @@ def test_a_record_shaped_wrongly_costs_the_restore_nothing(record, tmp_path):
     assert apply_mod.apply_browser_profiles(record, tmp_path) == []
 
 
-def test_an_unreadable_list_on_the_new_machine_is_replaced_not_raised(tmp_path):
-    """A half-written Local State -- the browser was killed mid-save -- must
-    not take the restore down with it."""
+@pytest.mark.parametrize("content", [
+    b'{"os_crypt": {"encrypted_key": "PRECIOUS"}, "profile": {',
+    b'{"os_crypt": {"encrypted_key": "PRECIOUS"}, "x": "\xff\xfe"}',
+    b'["PRECIOUS"]',
+])
+def test_an_unreadable_list_on_the_new_machine_is_left_alone(tmp_path, content):
+    """Local State also holds the key to the browser's saved passwords and
+    cookies. A fresh one written over a file that could not be read loses them."""
     destination = tmp_path / "new"
     relative = "AppData/Local/BraveSoftware/Brave-Browser/User Data"
     (destination / relative / "Default").mkdir(parents=True)
-    (destination / relative / "Local State").write_text("{not json", encoding="utf-8")
+    (destination / relative / "Local State").write_bytes(content)
     record = {"user_data": relative, "profiles": {"Default": {"name": "private"}}}
 
     results = apply_mod.apply_browser_profiles(record, destination)
 
-    assert [r.outcome for r in results] == [Outcome.APPLIED]
-    state = json.loads((destination / relative / "Local State").read_text(encoding="utf-8"))
-    assert state["profile"]["info_cache"]["Default"]["name"] == "private"
+    assert [r.outcome for r in results] == [Outcome.FAILED]
+    assert (destination / relative / "Local State").read_bytes() == content
 
 
 def test_both_profiles_survive_a_whole_backup_and_restore(tmp_path):

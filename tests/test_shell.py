@@ -127,40 +127,37 @@ def test_a_record_naming_a_value_the_table_never_asked_for_is_refused(tmp_path: 
     assert BAG not in env.registry
 
 
-def test_a_start_menu_from_another_windows_release_is_set_aside(tmp_path: Path):
+def start_menu(tmp_path: Path, build: str) -> tuple[Path, list]:
+    """This PC's Start menu, and the old one's as a restore leaves it."""
+    own = tmp_path / "start2.bin"
+    own.write_bytes(b"this machine's")
+    own.with_name(shell.START_LAYOUT_STAGED).write_bytes(b"the old machine's")
+    env = env_with(tmp_path, {BUILD_KEY: {"CurrentBuild": build}})
+    return own, apply_mod.apply_shell_layout(
+        None, None, {"windows_build": "22631", "restored_path": str(own)}, env,
+    )
+
+
+def test_a_start_menu_from_another_windows_release_does_not_replace_this_one(tmp_path: Path):
     """A Start menu that has to rebuild itself is a nuisance. One
     half-transplanted from another Windows version is worse, and the person it
-    happens to has no way to know why their computer looks broken."""
-    restored = tmp_path / "start2.bin"
-    restored.write_bytes(b"from the old release")
-    env = env_with(tmp_path, {BUILD_KEY: {"CurrentBuild": "26100"}})
-
-    (result,) = apply_mod.apply_shell_layout(
-        None, None,
-        {"windows_build": "22631", "restored_path": str(restored)},
-        env,
-    )
+    happens to has no way to know why their computer looks broken. It used to be
+    this machine's own that was moved away."""
+    own, (result,) = start_menu(tmp_path, "26100")
 
     assert result.outcome is Outcome.SKIPPED
     assert "22631" in result.detail and "26100" in result.detail
-    assert not restored.exists()
-    assert (tmp_path / "start2.bin.from-other-windows").read_bytes() == b"from the old release"
+    assert own.read_bytes() == b"this machine's"
 
 
-def test_a_start_menu_from_the_same_release_is_left_where_it_landed(tmp_path: Path):
-    restored = tmp_path / "start2.bin"
-    restored.write_bytes(b"layout")
-    env = env_with(tmp_path, {BUILD_KEY: {"CurrentBuild": "22631"}})
+def test_a_start_menu_from_the_same_release_replaces_this_one_and_keeps_it(tmp_path: Path):
+    """The file here was always kept, being different, and reported as put back."""
+    own, results = start_menu(tmp_path, "22631")
 
-    results = apply_mod.apply_shell_layout(
-        None, None,
-        {"windows_build": "22631", "restored_path": str(restored)},
-        env,
-    )
-
-    (kept,) = [r for r in results if r.name == "your Start menu"]
-    assert kept.outcome is Outcome.APPLIED
-    assert restored.read_bytes() == b"layout"
+    (put_back,) = [r for r in results if r.name == "your Start menu"]
+    assert put_back.outcome is Outcome.APPLIED
+    assert own.read_bytes() == b"the old machine's"
+    assert (tmp_path / "start2.bin.before-winmigrate").read_bytes() == b"this machine's"
     # And Explorer is restarted, because a Start menu nobody can see yet is the
     # same as one that did not come back.
     assert "Explorer" in [r.name for r in results]

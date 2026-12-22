@@ -258,7 +258,7 @@ def render_reinstall_plan(artifacts, console: Console) -> None:
         detail = str(artifacts.office_configuration)
         if office is not None:
             detail += f"\n{', '.join(office.titles)} — {office.platform}, channel {office.channel}"
-        table.add_row("Office (needs setup.exe from the ODT)", detail)
+        table.add_row("Office (installed with the apps)", detail)
     if artifacts.manual_list:
         table.add_row(f"by hand ({artifacts.manual_count} apps)", str(artifacts.manual_list))
     console.print(table)
@@ -361,6 +361,14 @@ def render_restore_report(report, console: Console, *, dry_run: bool | None = No
         lines.append(
             f"{'would go to' if dry_run else 'destination'}: [bold]{report.destination}[/bold]"
         )
+    if report.replaced:
+        lines.append(
+            f"replaced, with the old ones kept in {report.replaced_dir}: {report.replaced:,}"
+        )
+    if report.salvaged:
+        lines.append("[yellow]from a damaged backup: what could be read[/yellow]")
+    for name, folder in sorted(report.relocated.items()):
+        lines.append(f"{name} is here: {folder}")
     if report.skipped_existing:
         lines.append(
             f"already present and matching: {report.skipped_existing:,} "
@@ -431,7 +439,7 @@ def render_restore_report(report, console: Console, *, dry_run: bool | None = No
                 "completeness; nothing to do[/dim]"
             )
         if artifacts.office_configuration:
-            lines.append("an Office configuration matching the old install was written")
+            lines.append("Office is installed with them, in the edition you had")
         lines.append(f"files: [bold]{artifacts.directory}[/bold]")
         from .reinstall import console_command  # noqa: PLC0415
 
@@ -603,8 +611,7 @@ def render_applied_settings(applied, console: Console) -> None:
     if done:
         console.print(
             f"[green]Re-applied {len(done)} setting(s)[/green] "
-            f"[dim]— Wi-Fi networks, printers, drives and variables need no "
-            f"sign-in, so they were done for you.[/dim]"
+            f"[dim]— none of these needs a sign-in, so they were done for you.[/dim]"
         )
     if failed:
         table = Table(

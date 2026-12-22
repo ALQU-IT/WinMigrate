@@ -900,7 +900,14 @@ def test_a_restore_says_which_settings_it_put_back(monkeypatch, bundle: Path, tm
     wizard.destination_var.set(str(destination))
     wizard._show(Step.RESTORE_CONFIRM)
 
-    assert "Wi-Fi networks, printers" in wizard.restore_summary.cget("text")
+    # Not a profile, so the settings are off until asked for -- and it says why.
+    assert not wizard.apply_settings_var.get()
+    assert "not your profile" in wizard.apply_settings_hint.cget("text")
+    wizard.apply_settings_var.set(True)
+    wizard._refresh_restore_summary()
+    assert wizard.apply_settings_var.get(), "a choice made on the page stands"
+    assert "Your settings will be put back too" in wizard.restore_summary.cget("text")
+    assert "Wi-Fi networks, printers" in wizard.SETTINGS_HINT
 
     wizard._show(Step.RESTORING)
     assert pump(wizard) == "restored"

@@ -15,12 +15,18 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .odt import generate_configuration, run_setup
-from .scan.office import REACTIVATION_STEPS, OfficeInstallation, read_configuration
+from .scan.office import (
+    CLICK_TO_RUN_CONFIG,
+    REACTIVATION_STEPS,
+    OfficeInstallation,
+    read_configuration,
+)
 from .util import process
 
 log = logging.getLogger(__name__)
@@ -40,7 +46,12 @@ STARTUP_FILE = "startup-entries.json"
 #: Which startup programs are on or off, for the same second look.
 STARTUP_CHOICES_FILE = "startup-switches.json"
 
-WINGET_IMPORT_TIMEOUT = 7200
+#: Present when Office is to be offered with the other programs. A file of its
+#: own because the configuration is written either way, for doing it by hand.
+OFFICE_OFFER_FILE = "office-offered"
+#: What the look again after an install needs when there is no backup open: the
+#: old PATH, the old profile's folder, and which files hold program settings.
+AFTER_INSTALL_FILE = "after-install.json"
 
 
 @dataclass(slots=True)
@@ -193,10 +204,30 @@ def write_artifacts(
             path = directory / OFFICE_CONFIG_FILE
             path.write_text(generate_configuration(installation), encoding="utf-8")
             artifacts.office_configuration = path
+            _offer_office(artifacts)
         except ValueError as exc:  # pragma: no cover -- guarded by product_ids above
             artifacts.notes.append(f"could not generate an Office configuration: {exc}")
 
     return artifacts
+
+
+def _offer_office(artifacts: Artifacts) -> None:
+    """Put Office on the list of programs to install, unless the company brings it.
+
+    On its own list it needed a download, a file dragged beside another and a
+    command; most people's old machine had Office and most people's new one did
+    not get it back.
+    """
+    offer = artifacts.directory / OFFICE_OFFER_FILE
+    if artifacts.company_managed:
+        offer.unlink(missing_ok=True)
+        return
+    offer.write_text("Office is installed with the other programs.\n", encoding="utf-8")
+    if artifacts.winget_import is None:
+        # Office alone. The list of programs is read from this file.
+        path = artifacts.directory / WINGET_IMPORT_FILE
+        path.write_text(json.dumps({"Sources": []}, indent=2), encoding="utf-8")
+        artifacts.winget_import = path
 
 
 #: The console build's name in the shipped package. The window is
@@ -577,138 +608,11 @@ def office_reactivation_steps(installation: OfficeInstallation | None) -> list[s
 
 
 #: Removes the installers' own progress windows. Worth having and not worth
-#: worrying about: ``winget import`` does not offer it on every build, and what
-#: keeps an install unattended is not this.
-#:
-#: What keeps it unattended is ``--disable-interactivity``, which is passed
-#: unconditionally, together with winget's ordinary behaviour of running each
-#: package with the silent switches its manifest declares. A wizard that stops
-#: to ask where to install is what ``--interactive`` is for, and that is never
-#: passed here. So a winget without this flag installs the same packages
-#: without asking the same questions; the difference is whether progress
-#: windows appear while it works.
+#: worrying about: what keeps an install unattended is
+#: ``--disable-interactivity``, which is passed unconditionally. A winget
+#: without this flag installs the same packages without asking the same
+#: questions; the difference is whether progress windows appear meanwhile.
 SILENT_FLAG = "--silent"
-
-#: Without this, an import is a list of *exact versions* to install.
-#:
-#: ``winget export`` writes down the version of each package that was
-#: installed, and ``winget import`` then insists on that version. The community
-#: repository does not keep old manifests, so within weeks the version on the
-#: old machine is one nobody can install any more, and the import answers
-#: "No version found matching: 8.8.1" and then "Search failed for:
-#: Notepad++.Notepad++" -- for every package at once, because they all aged
-#: together. The migration reports nothing installed and every reason looks
-#: like a missing package.
-#:
-#: Some versions are unusable from the moment they are written. An entry winget
-#: matched through Add/Remove Programs can carry whatever the installer put
-#: there, so the export ends up asking for "Unknown", or for "< 17.14.41",
-#: which is not a version at all.
-#:
-#: This is the documented way to say "the newest one will do", which for
-#: somebody moving to a new machine is what they wanted anyway: they are not
-#: trying to reproduce last year's build of Notepad++, they are trying to get
-#: Notepad++ back.
-IGNORE_VERSIONS_FLAG = "--ignore-versions"
-
-#: Asked about rather than assumed, newest concern first. Anything here is
-#: added only when this machine's winget says it takes it.
-OPTIONAL_FLAGS: tuple[str, ...] = (IGNORE_VERSIONS_FLAG, SILENT_FLAG)
-
-#: What it actually costs when a winget will not take one of these, so the log
-#: records the consequence rather than only the refusal. A line saying an
-#: option was declined reads like a fault; most of the time it is not one, and
-#: somebody reading the log after a migration deserves to know which.
-FLAG_CONSEQUENCES: dict[str, str] = {
-    SILENT_FLAG: (
-        "installers may show their own progress windows; they still will not "
-        "ask questions, which is --disable-interactivity's job and is always on"
-    ),
-    IGNORE_VERSIONS_FLAG: (
-        "no effect here -- the versions have already been left out of the "
-        "import file for this reason"
-    ),
-}
-
-
-def accepted_flags(runner=process.run) -> tuple[str, ...]:
-    """Which of :data:`OPTIONAL_FLAGS` this winget's ``import`` will take.
-
-    Asked, never assumed. Passing an option winget does not know is not a
-    degraded install -- it is a usage error raised before the first package, so
-    nothing installs at all, which is the worst outcome available here.
-
-    So the help is read, once, and searched for each flag by name. Option names
-    are not translated, so this works on a machine running Windows in any
-    language, and a winget that is missing or broken answers nothing and the
-    import runs as it always did.
-    """
-    result = runner(["winget", "import", "-?"], timeout=60)
-    help_text = result.stdout or ""
-    accepted = tuple(flag for flag in OPTIONAL_FLAGS if flag in help_text)
-    log.info(
-        "winget import accepts: %s", ", ".join(accepted) if accepted else "none of the extras"
-    )
-    for flag in OPTIONAL_FLAGS:
-        if flag not in accepted:
-            log.info(
-                "winget import does not accept %s, so it is left off: %s",
-                flag, FLAG_CONSEQUENCES.get(flag, "the import runs without it"),
-            )
-    return accepted
-
-
-def supports_silent(runner=process.run) -> bool:
-    """Does this winget's ``import`` take ``--silent``? See :data:`SILENT_FLAG`
-    for what it costs when it does not, which is less than the name suggests.
-    """
-    return SILENT_FLAG in accepted_flags(runner)
-
-
-def supports_ignore_versions(runner=process.run) -> bool:
-    """Does this winget's ``import`` take ``--ignore-versions``?"""
-    return IGNORE_VERSIONS_FLAG in accepted_flags(runner)
-
-
-def winget_import_command(import_file: Path, extra: "tuple[str, ...] | list[str]" = ()) -> list[str]:
-    """The command that replays winget's export on this machine.
-
-    ``--ignore-unavailable`` keeps one missing package from aborting the rest,
-    and ``--accept-package-agreements`` is required for an unattended run --
-    the user has already agreed to this step at the prompt.
-
-    ``extra`` is whatever of :data:`OPTIONAL_FLAGS` this machine's winget said
-    it would take, which is worked out once by :func:`accepted_flags` rather
-    than guessed here.
-
-    Named separately from the running of it because it is run two ways: the
-    command line waits for the whole thing, and the window streams it so a
-    ninety-seven application install is something you can watch rather than a
-    bar that moves once at the end.
-    """
-    command = [
-        "winget",
-        "import",
-        "-i",
-        str(import_file),
-        "--accept-source-agreements",
-        "--accept-package-agreements",
-        "--ignore-unavailable",
-        "--disable-interactivity",
-    ]
-    command.extend(extra)
-    return command
-
-
-def import_command(import_file: Path, runner=process.run) -> list[str]:
-    """The import command this machine's winget will actually accept."""
-    return winget_import_command(import_file, accepted_flags(runner))
-
-
-def run_winget_import(import_file: Path, runner=process.run) -> process.CommandResult:
-    """Replay winget's export on this machine, waiting for it to finish."""
-    return runner(import_command(import_file, runner), timeout=WINGET_IMPORT_TIMEOUT)
-
 
 #: What to say about a package once it is installed, when installing it has a
 #: side effect somebody would otherwise take for a fault.
@@ -723,6 +627,14 @@ AFTER_INSTALL_NOTES: dict[str, str] = {
     "Local Security Authority. Bonjour still works; tick 'Don't show this "
     "message again' and close it. Leave LSA protection on",
 }
+
+
+#: Office, among the packages. Not a winget id: it is installed from the
+#: configuration the restore wrote, with Microsoft's own deployment tool.
+OFFICE_ID = "Microsoft Office"
+OFFICE_SOURCE = "office"
+OFFICE_TOOL = "Microsoft.OfficeDeploymentTool"
+OFFICE_TIMEOUT = 2 * 60 * 60
 
 
 @dataclass(slots=True, frozen=True)
@@ -760,6 +672,12 @@ def packages(import_file: Path) -> list[Package]:
             if isinstance(identifier, str) and identifier and identifier not in seen:
                 seen.add(identifier)
                 found.append(Package(identifier, name))
+    folder = import_file.parent
+    if (folder / OFFICE_OFFER_FILE).is_file() and (folder / OFFICE_CONFIG_FILE).is_file():
+        # winget's own Office package is whatever edition Microsoft offers
+        # today; the configuration is the one that was on the old machine.
+        found = [entry for entry in found if entry.identifier.lower() != "microsoft.office"]
+        found.append(Package(OFFICE_ID, OFFICE_SOURCE))
     return found
 
 
@@ -851,6 +769,13 @@ RESULTS_FILE = "install-results.jsonl"
 #: winget's documented return codes -- the ones this step answers differently.
 INSTALL_LOCATION_REQUIRED = 0x8A15005F
 NO_PACKAGE_FOUND = 0x8A150014
+#: The package is per user and refuses to be installed as administrator.
+PROHIBITS_ELEVATION = 0x8A150056
+#: Windows installs one thing at a time, and something else is being installed
+#: -- on a new machine, very often its own first round of updates.
+INSTALLER_BUSY = 0x8A150102
+BUSY_ATTEMPTS = 3
+BUSY_WAIT_SECONDS = 60
 #: "Already here" in its several spellings: the same package, a newer one, or
 #: one winget found and had nothing to upgrade it with. Not a failure: the
 #: program is on the machine, which is the whole of what was asked.
@@ -862,8 +787,15 @@ RESTART_TO_FINISH = frozenset({0x8A150109, 0x8A15010B})
 REASONS = {
     NO_PACKAGE_FOUND: "winget no longer has this package -- it is on the by-hand list",
     INSTALL_LOCATION_REQUIRED: "this package has to be told where to install",
+    PROHIBITS_ELEVATION: "it does not install as administrator; install it yourself, from "
+    "its website or with winget in an ordinary Terminal window",
+    0x8A150008: "its download failed; try again later",
+    0x8A150010: "it has no installer for this kind of PC",
+    0x8A150011: "its download does not match what winget expects, usually because the "
+    "publisher has just updated it; try again in a day or two",
+    0x80190194: "its download link no longer works; get it from the publisher's website",
     0x8A150101: "the program is running; close it and try again",
-    0x8A150102: "another installation was in progress",
+    INSTALLER_BUSY: "Windows was busy with another installation; try again in a while",
     0x8A150103: "a file it needs was in use",
     0x8A150104: "it needs something this machine does not have",
     0x8A150105: "the disk is full",
@@ -969,7 +901,9 @@ def default_location(package: Package, environ=None) -> str:
 
     environ = os.environ if environ is None else environ
     base = environ.get("ProgramFiles") or "C:\\Program Files"
-    name = package.identifier.rsplit(".", 1)[-1] or package.identifier
+    # Without the publisher, and with everything after it: the last part alone
+    # put "TeamSpeakSystems.TeamSpeakClient.Beta.6" into a folder named "6".
+    name = package.identifier.split(".", 1)[-1] or package.identifier
     return f"{base}\\{name}"
 
 
@@ -1006,6 +940,9 @@ def install_packages(
     on_result=None,
     cancelled=None,
     environ=None,
+    folder: Path | None = None,
+    as_user=None,
+    pause=time.sleep,
 ) -> list[PackageResult]:
     """Install each package on its own, so that one failure costs one program.
 
@@ -1016,7 +953,13 @@ def install_packages(
 
     A package that insists on an install location is tried once more with one
     (see :func:`default_location`) rather than written off: the migration's
-    whole point is that nobody has to sit there answering installers.
+    whole point is that nobody has to sit there answering installers. One that
+    finds Windows busy with another installation waits for it, and one that
+    refuses to run as administrator is run as the person at the screen, with
+    ``as_user`` (see :func:`user_runner`).
+
+    ``folder`` is where the install files are; Office is installed from the
+    configuration there.
     """
     runner = runner or process.run
     if flags is None:
@@ -1027,8 +970,10 @@ def install_packages(
             break
         if on_start is not None:
             on_start(index, package)
-        command = install_command(package, flags)
-        answer = classify(package, runner(command, timeout=PACKAGE_TIMEOUT))
+        if package.source == OFFICE_SOURCE:
+            answer = install_office(folder, runner, flags, environ)
+        else:
+            answer = _install_one(package, runner, flags, cancelled, pause)
         if answer.code == INSTALL_LOCATION_REQUIRED:
             location = default_location(package, environ)
             log.info("%s needs an install location; trying %s", package.identifier, location)
@@ -1039,6 +984,12 @@ def install_packages(
             if retry.present:
                 retry.detail = f"installed into {location}"
             answer = retry
+        if answer.code == PROHIBITS_ELEVATION and as_user is not None:
+            log.info("%s will not install as administrator; trying as the user",
+                     package.identifier)
+            result = as_user(install_command(package, flags), PACKAGE_TIMEOUT, cancelled)
+            if result is not None:
+                answer = classify(package, result)
         log.info("install %s: %s%s", package.identifier, answer.outcome,
                  f" ({answer.detail})" if answer.detail else "")
         results.append(answer)
@@ -1048,6 +999,96 @@ def install_packages(
             # Asking a missing winget ninety more times tells nobody anything.
             break
     return results
+
+
+def _install_one(package: Package, runner, flags, cancelled, pause) -> PackageResult:
+    """One package, asked for again while Windows is busy with something else."""
+    for attempt in range(1, BUSY_ATTEMPTS + 1):
+        answer = classify(package, runner(install_command(package, flags), timeout=PACKAGE_TIMEOUT))
+        if answer.code != INSTALLER_BUSY or attempt == BUSY_ATTEMPTS:
+            return answer
+        log.info("another installation is running; asking again for %s", package.identifier)
+        for _second in range(BUSY_WAIT_SECONDS):
+            if cancelled is not None and cancelled():
+                return PackageResult(package.identifier, "stopped", "stopped before it finished")
+            pause(1)
+    return answer  # pragma: no cover -- the loop always returns
+
+
+def user_runner(folder: Path):
+    """How to run a package's installer as the person at the screen, or None.
+
+    None when this process is not elevated, and there is nothing to step down
+    from. ``folder`` is one both identities can use.
+    """
+    from . import winlaunch  # noqa: PLC0415
+
+    if not winlaunch.is_windows() or not winlaunch.is_elevated():
+        return None
+    return lambda command, timeout, cancelled=None: winlaunch.run_as_shell_user(
+        command, folder, timeout, cancelled
+    )
+
+
+def install_office(folder: Path | None, runner, flags=(), environ=None, env=None) -> PackageResult:
+    """Office, from the configuration of the old machine's.
+
+    Microsoft's own Office Deployment Tool does it, fetched with winget like
+    any other package. A machine that already has an Office keeps it: two
+    editions side by side is a state Microsoft does not support.
+    """
+    configuration = folder / OFFICE_CONFIG_FILE if folder is not None else None
+    if configuration is None or not configuration.is_file():
+        return PackageResult(OFFICE_ID, "failed", "its configuration file is missing")
+    if env is None:
+        from .platform_win import Environment  # noqa: PLC0415
+
+        env = Environment.live()
+    here = read_configuration(env.read_registry_key("HKLM", CLICK_TO_RUN_CONFIG) or {})
+    if here.present:
+        return PackageResult(OFFICE_ID, "already", "already on this machine")
+    setup = find_office_setup(environ)
+    if setup is None:
+        tool = classify(
+            Package(OFFICE_TOOL),
+            runner(install_command(Package(OFFICE_TOOL), flags), timeout=PACKAGE_TIMEOUT),
+        )
+        if tool.outcome in {"no_winget", "stopped"}:
+            return PackageResult(OFFICE_ID, tool.outcome, tool.detail, tool.code)
+        setup = find_office_setup(environ)
+        if setup is None:
+            detail = tool.detail if not tool.present else "its setup.exe was not found"
+            return PackageResult(
+                OFFICE_ID, "failed",
+                f"Microsoft's Office Deployment Tool could not be used ({detail}); sign in at "
+                "office.com and choose Install", tool.code,
+            )
+    result = runner([str(setup), "/configure", str(configuration)], timeout=OFFICE_TIMEOUT)
+    if result.error == "stopped":
+        return PackageResult(OFFICE_ID, "stopped", "stopped before it finished")
+    if not result.ok:
+        return PackageResult(
+            OFFICE_ID, "failed",
+            f"its setup did not finish ({result.error or f'exit code {result.returncode}'}); "
+            "sign in at office.com and choose Install", result.returncode,
+        )
+    return PackageResult(OFFICE_ID, "installed", "open Word or Excel and sign in to activate it", 0)
+
+
+def find_office_setup(environ=None) -> Path | None:
+    """The deployment tool's ``setup.exe``, where its installer puts it."""
+    import os  # noqa: PLC0415
+
+    environ = os.environ if environ is None else environ
+    for variable in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        base = environ.get(variable)
+        if not base:
+            continue
+        for name in ("OfficeDeploymentTool", "Office Deployment Tool"):
+            setup = Path(base) / name / "setup.exe"
+            if setup.is_file():
+                return setup
+    return None
 
 
 @dataclass(slots=True)

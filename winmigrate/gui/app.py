@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import capture as capture_mod
+from .. import keepawake
 from ..capture import CaptureOptions
 from ..config import ScanConfig
 from ..manifest import detect_source_machine
@@ -262,6 +263,11 @@ class WinMigrateWizard:
         #: and which checks are still running. See _describe_bundle.
         self._integrity: dict[tuple, tuple[bool, str | None]] = {}
         self._integrity_running: set[tuple] = set()
+        #: The damaged backup somebody chose to restore what is left of.
+        self._salvage_key: tuple | None = None
+        #: The destination the settings box was last decided for.
+        self._settings_decided_for: str | None = None
+        self._settings_for_profile = True
         #: Windhawk's own import, running in the background after the install.
         self.windhawk_running = False
         #: (package id, name shown) for the software page, and the restore the
@@ -956,6 +962,17 @@ class WinMigrateWizard:
         self.restore_total = self.ttk.Label(row, text="", style="Body.TLabel")
         self.restore_total.pack(side="right")
 
+    SETTINGS_HINT = (
+        "Wi-Fi networks, printers, mapped drives, environment variables, login "
+        "programs, the taskbar, desktop background, notifications, Windows "
+        "preferences and program settings. Nothing that needs a password or a "
+        "licence: those stay on the list at the end for you to do."
+    )
+    SETTINGS_ELSEWHERE_HINT = (
+        "Switched off because that folder is not your profile: the settings would "
+        "change your own account, not the folder. Tick it if you want them anyway."
+    )
+
     def _page_restore_confirm(self, page: Any) -> None:
         tk, ttk = self.tk, self.ttk
         ttk.Label(page, text="Put the files into", style="Body.TLabel").pack(anchor="w")
@@ -994,6 +1011,15 @@ class WinMigrateWizard:
             variable=self.overwrite_var, style="Wizard.TCheckbutton",
             command=self._refresh_restore_summary,
         ).pack(anchor="w", pady=(6, 0))
+        ttk.Label(
+            page,
+            text="Off, your own version of a file is kept and the backup's copy "
+            "is left out. On, your version is moved to a WinMigrate-Replaced "
+            "folder first. Identical files are skipped either way.",
+            style="Hint.TLabel",
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w", padx=(theme.INDENT, 0))
         # A restore changes more than files, and the window was not saying so.
         # The command line has always had --no-apply-settings; this is the same
         # choice, made where the person can see what it covers.
@@ -1004,23 +1030,14 @@ class WinMigrateWizard:
             variable=self.apply_settings_var, style="Wizard.TCheckbutton",
             command=self._refresh_restore_summary,
         ).pack(anchor="w", pady=(6, 0))
-        ttk.Label(
+        self.apply_settings_hint = ttk.Label(
             page,
-            text="Wi-Fi networks, printers, mapped drives and your own "
-            "environment variables. Nothing that needs a password or a licence: "
-            "those stay on the list at the end for you to do.",
+            text=self.SETTINGS_HINT,
             style="Hint.TLabel",
             wraplength=620,
             justify="left",
-        ).pack(anchor="w", padx=(theme.INDENT, 0))
-        ttk.Label(
-            page,
-            text="Off, your own version of a file is kept and the backup's copy "
-            "is left out. Identical files are skipped either way.",
-            style="Hint.TLabel",
-            wraplength=620,
-            justify="left",
-        ).pack(anchor="w", padx=(theme.INDENT, 0))
+        )
+        self.apply_settings_hint.pack(anchor="w", padx=(theme.INDENT, 0))
 
         self.restore_summary = ttk.Label(
             page, text="", style="Body.TLabel", justify="left", wraplength=640
@@ -2616,15 +2633,43 @@ class WinMigrateWizard:
             daemon=True,
         ).start()
 
+    def _salvaging(self, bundle: Path) -> bool:
+        """Did somebody choose to restore what is left of this damaged file?"""
+        return self._salvage_key is not None and self._salvage_key == _file_key(bundle)
+
+    def _offer_salvage(self, problem: str) -> bool:
+        """A damaged backup: ask whether to restore what can still be read."""
+        from tkinter import messagebox  # noqa: PLC0415
+
+        accepted = messagebox.askyesno(
+            "WinMigrate",
+            f"This backup is damaged.\n\n{problem}\n\n"
+            "If you can copy it again from where it was made, do that first.\n\n"
+            "Otherwise, restore what can still be read? Files that are damaged are "
+            "left out and listed at the end.",
+        )
+        log.info("damaged backup: restoring what is left was %s",
+                 "accepted" if accepted else "declined")
+        if accepted:
+            self._salvage_key = _file_key(Path(self.bundle_var.get().strip()))
+        return bool(accepted)
+
     def _open_worker(self, bundle: Path, passphrase: str) -> None:
         from .. import restore as restore_mod  # noqa: PLC0415
 
         try:
             self.events.put(("status", "Checking the file arrived intact…"))
-            manifest = restore_mod.read_manifest(bundle, passphrase)
+            if self._salvaging(bundle):
+                manifest = restore_mod.read_manifest(bundle, passphrase, salvage=True)
+            else:
+                manifest = restore_mod.read_manifest(bundle, passphrase)
             self.events.put(("opened", manifest))
         except Exception as exc:  # noqa: BLE001 -- surfaced on the page
-            self.events.put(("open-failed", str(exc)))
+            log.info("the backup could not be opened: %s", exc)
+            damaged = not self._salvaging(bundle) and restore_mod.can_be_salvaged(
+                bundle, passphrase
+            )
+            self.events.put(("open-damaged" if damaged else "open-failed", str(exc)))
 
     def _render_restore_rows(self) -> None:
         self.restore_tree.delete(*self.restore_tree.get_children())
@@ -2685,6 +2730,7 @@ class WinMigrateWizard:
         total_bytes, total_files = selection.selected_totals(
             self.data.restore_rows, self.data.restore_selected
         )
+        self._decide_settings_box()
         lines = [
             f"From:   {self.bundle_var.get()}",
             f"Into:   {self.destination_var.get()}",
@@ -2705,23 +2751,49 @@ class WinMigrateWizard:
                 "them at the same time can damage its own data.",
             ]
         lines += self._profiles_in_use_warning()
-        short = self._room_shortfall(total_bytes)
+        short = self._room_shortfall()
         if short:
             lines += ["", short]
         if self.apply_settings_var.get() and not self.dry_run_var.get():
-            lines += [
-                "",
-                "Wi-Fi networks, printers, mapped drives and environment variables "
-                "will be put back too.",
-            ]
+            lines += ["", "Your settings will be put back too."]
         if self.dry_run_var.get():
             lines += ["", "Practice run: nothing will be written."]
         elif self.overwrite_var.get():
-            lines += ["", "Files already here that differ will be replaced."]
+            lines += [
+                "",
+                "Files already here that differ will be replaced. The old ones are "
+                "kept in a WinMigrate-Replaced folder.",
+            ]
         else:
             lines += ["", "Files already here that differ will be kept, not replaced."]
         self.restore_summary.configure(text="\n".join(lines))
         self._refresh_buttons()
+
+    def _decide_settings_box(self) -> None:
+        """Untick the settings when the files go somewhere that is not a profile.
+
+        Settings go into this account's registry wherever the files go, so
+        unpacking a backup into a folder to look at it changed the background,
+        the taskbar and the login programs of whoever looked. Only when the
+        answer changes: the tick is the person's own after that.
+        """
+        from .. import restore as restore_mod  # noqa: PLC0415
+
+        raw = self.destination_var.get().strip()
+        if not raw or raw == self._settings_decided_for:
+            return
+        self._settings_decided_for = raw
+        try:
+            profile = restore_mod.is_profile(Path(raw))
+        except Exception:  # noqa: BLE001 -- not knowing leaves the box as it is
+            log.warning("could not tell whether %s is a profile", raw, exc_info=True)
+            return
+        if profile != self._settings_for_profile:
+            self._settings_for_profile = profile
+            self.apply_settings_var.set(profile)
+        self.apply_settings_hint.configure(
+            text=self.SETTINGS_HINT if profile else self.SETTINGS_ELSEWHERE_HINT
+        )
 
     def _destination_entered(self, _event: Any = None) -> str:
         """Enter in the destination field takes the path, and goes no further.
@@ -2790,38 +2862,48 @@ class WinMigrateWizard:
             and item.get("id")
         }
 
-    def _room_shortfall(self, needed: int) -> str:
+    def _room_shortfall(self) -> str:
         """Say on the page, not in an error afterwards, when there is no room.
 
         The restore refuses either way; being told before pressing Start is the
         difference between choosing fewer items and finding out at the end of a
-        page you have already left.
+        page you have already left. The same sum as the restore's own, so that
+        the two never disagree.
         """
-        import shutil  # noqa: PLC0415
+        from .. import relocate  # noqa: PLC0415
+        from .. import restore as restore_mod  # noqa: PLC0415
 
         raw = self.destination_var.get().strip()
-        if not raw or self.dry_run_var.get() or needed <= 0:
+        chosen = tuple(self.data.restore_selected)
+        if not raw or self.dry_run_var.get() or not chosen:
             return ""
-        target = Path(raw)
-        while not target.exists() and target != target.parent:
-            target = target.parent
+        destination, manifest = Path(raw), self.manifest or {}
         try:
-            free = shutil.disk_usage(target).free
-        except OSError:
+            folders = relocate.known_folder_targets(
+                manifest, destination, restore_mod.settings_environment(destination)
+            )
+            short = restore_mod.space_shortfall(manifest, destination, chosen, folders)
+        except (OSError, ValueError):
             return ""
-        from ..restore import FREE_SPACE_MARGIN  # noqa: PLC0415
-
-        if free >= needed + FREE_SPACE_MARGIN:
+        if short is None:
             return ""
         return (
-            f"⚠ Not enough room: this needs about {humanize.bytes_(needed)} and "
-            f"{humanize.bytes_(free)} is free. Untick some items, or restore to "
-            "another drive."
+            f"⚠ Not enough room at {short.where}: this needs about "
+            f"{humanize.bytes_(short.needed)} and {humanize.bytes_(short.free)} is "
+            "free. Untick some items, or restore to another drive."
         )
 
     def _start_restore(self) -> None:
         from ..restore import RestoreOptions  # noqa: PLC0415
 
+        bundle = Path(self.bundle_var.get())
+        # The file has been checked and its list read; both are handed over, or
+        # the restore reads the whole backup twice more before it starts.
+        verdict = self._integrity.get(_file_key(bundle))
+        if verdict is not None and verdict[1] and not self._salvaging(bundle):
+            if not self._offer_salvage(verdict[1]):
+                self._show(Step.RESTORE_CONFIRM)
+                return
         total_bytes, _files = selection.selected_totals(
             self.data.restore_rows, self.data.restore_selected
         )
@@ -2834,8 +2916,11 @@ class WinMigrateWizard:
         self.restore_status.configure(text="Starting\u2026")
         self.restore_detail.configure(text="")
         options = RestoreOptions(
-            bundle=Path(self.bundle_var.get()),
+            bundle=bundle,
             passphrase=self.bundle_passphrase.get(),
+            manifest=self.manifest,
+            integrity=verdict,
+            salvage=self._salvaging(bundle),
             destination=Path(self.destination_var.get()),
             dry_run=self.dry_run_var.get(),
             overwrite=self.overwrite_var.get(),
@@ -3046,16 +3131,24 @@ class WinMigrateWizard:
         try:
             if not wanted:
                 run = reinstall_mod.InstallRun(0)
-            elif self._can_install_programs():
-                run = self._install_here(wanted)
             else:
-                run = self._install_elevated(import_file, wanted, everything)
+                # An hour or two of downloads with nobody touching the machine
+                # is exactly when Windows decides to sleep.
+                with keepawake.KeepAwake("install"):
+                    run = (
+                        self._install_here(wanted, import_file.parent)
+                        if self._can_install_programs()
+                        else self._install_elevated(import_file, wanted, everything)
+                    )
+            settled = self._settled_after_install(run)
+            if settled is not None:
+                self.events.put(("install-settled", settled))
             self.events.put(("installed", run))
         except Exception as exc:  # noqa: BLE001 -- surfaced in the window
             log.warning("the install could not be run", exc_info=True)
             self.events.put(("install-failed", str(exc)))
 
-    def _install_here(self, wanted: list) -> Any:
+    def _install_here(self, wanted: list, folder: Path) -> Any:
         """Install each package from this process, which already has the rights."""
         from .. import reinstall as reinstall_mod  # noqa: PLC0415
         from ..util import process  # noqa: PLC0415
@@ -3077,6 +3170,8 @@ class WinMigrateWizard:
             ),
             on_result=lambda result: self.events.put(("install-result", result)),
             cancelled=self._install_stop.is_set,
+            folder=folder,
+            as_user=reinstall_mod.user_runner(folder),
         )
         stopped = self._install_stop.is_set() or any(r.outcome == "stopped" for r in results)
         return reinstall_mod.InstallRun(len(wanted), results, "stopped" if stopped else None)
@@ -3314,48 +3409,35 @@ class WinMigrateWizard:
         )
         return "Install again \u2014 what is already here is skipped" if unfinished else ""
 
-    def _settle_after_install(self) -> None:
-        """Finish the jobs that could not be done before the software existed.
+    def _settled_after_install(self, run: Any) -> list | None:
+        """Ask again what the restore asked before the software existed.
 
-        A restore runs files, then settings, then -- much later, and only once
-        the user has agreed to it -- the software. Anything that depends on a
-        program being present is therefore asked too early the first time, and
-        has to be asked again here.
+        On the install's own thread: it writes registry keys and restarts
+        Explorer, waiting for the desktop to come back, and a window that does
+        that itself stops answering while it does. Returns the restore's
+        settings with the new answers in them, or None when nothing arrived --
+        asking again about programs that are still not here reports the same
+        skips twice, and restarts Explorer for nothing.
         """
-        self._restore_startup_after_install()
-        self._refresh_taskbar_after_install()
-        self._restore_windhawk_after_install()
+        from .. import afterinstall  # noqa: PLC0415
 
-    def _restore_startup_after_install(self) -> None:
-        """Put back the login entries whose programs have just arrived.
-
-        Every one of them was skipped during the restore, correctly and
-        uselessly: none of those programs were on the machine yet. This is the
-        same question asked at the only moment it has a meaningful answer.
-        """
-        from .. import apply as apply_mod  # noqa: PLC0415
-
-        result = self.install_result
         report = self.restore_report
-        # Only when something arrived: asking again about thirteen programs
-        # that are still not here reports the same thirteen skips twice.
-        if result is None or not result.installed_any or report is None:
-            return
-        env = getattr(report, "settings_env", None)
-        record = self._manifest_record("settings:startup_run")
-        if record:
-            applied = getattr(report, "applied", []) or []
-            fresh = apply_mod.retry_startup(record, applied, env=env)
-            if fresh:
-                report.applied = apply_mod.supersede(applied, fresh)
-        # Then the on/off switches: packaged apps that just arrived, and any
-        # program an installer switched back on.
-        choices = self._manifest_record("settings:startup_choices")
-        if choices:
-            applied = getattr(report, "applied", []) or []
-            fresh = apply_mod.retry_startup_choices(choices, applied, env=env)
-            if fresh:
-                report.applied = apply_mod.supersede(applied, fresh)
+        artifacts = getattr(report, "artifacts", None)
+        if not run.installed_any or artifacts is None:
+            return None
+        directory = Path(str(artifacts.directory))
+        try:
+            return afterinstall.settle(
+                directory, directory.parent, getattr(report, "settings_env", None),
+                list(getattr(report, "applied", []) or []),
+                on_step=lambda title: self.events.put(
+                    ("install-settling", f"Putting back {title}\u2026")
+                ),
+                manifest=getattr(report, "manifest", None), windhawk=False,
+            )
+        except Exception:  # noqa: BLE001 -- the programs are installed either way
+            log.warning("could not settle after the install", exc_info=True)
+            return None
 
     def _restore_windhawk_after_install(self) -> None:
         """Hand the Windhawk backup to Windhawk, now that it is installed.
@@ -3394,48 +3476,6 @@ class WinMigrateWizard:
             )
         self.events.put(("windhawk-done", result))
 
-    def _manifest_record(self, item_id: str) -> dict | None:
-        """One item's record out of the restored manifest, or None."""
-        manifest = getattr(self.restore_report, "manifest", None) or {}
-        for item in manifest.get("items", []) or []:
-            if isinstance(item, dict) and item.get("id") == item_id:
-                record = item.get("record")
-                return record if isinstance(record, dict) else None
-        return None
-
-    def _refresh_taskbar_after_install(self) -> None:
-        """Make the taskbar resolve now that its programs exist.
-
-        The restore put the taskbar back before installing anything, because
-        that is the order a restore runs in. A pin is a shortcut, and a shortcut
-        to a program that is not there yet resolves to a blank icon Explorer
-        then remembers -- so once the install has finished, Explorer is asked
-        once more. Only when there was a taskbar to put back and something was
-        actually installed: a flicker for nothing is a flicker for nothing.
-        """
-        from .. import apply as apply_mod  # noqa: PLC0415
-
-        result = self.install_result
-        if result is None or not result.installed_any or not self.restore_report:
-            return
-        applied = getattr(self.restore_report, "applied", []) or []
-        if not any(entry.kind == "layout" for entry in applied):
-            return
-        env = getattr(self.restore_report, "settings_env", None)
-        artifacts = getattr(self.restore_report, "artifacts", None)
-        stash = (
-            Path(str(artifacts.directory)) / apply_mod.TASKBAR_STASH
-            if artifacts is not None else None
-        )
-        if stash is not None and stash.is_dir():
-            # The pins and their shortcuts again, now that the programs exist.
-            self.restore_report.applied = apply_mod.supersede(
-                applied, apply_mod.repin_taskbar(stash, env)
-            )
-        else:
-            self.restore_report.applied.append(apply_mod.refresh_shell(env))
-        log.info("taskbar refreshed after the install")
-
     def _reinstall_lines(self, report: Any) -> list[str]:
         """The software a restore prepared and deliberately did not install.
 
@@ -3456,7 +3496,7 @@ class WinMigrateWizard:
             return []
         directory = str(getattr(artifacts, "directory", ""))
         counts = []
-        if getattr(artifacts, "winget_import", None):
+        if getattr(artifacts, "winget_import", None) and artifacts.reinstallable_count:
             counts.append(f"{artifacts.reinstallable_count} can be reinstalled for you")
         if getattr(artifacts, "manual_count", 0):
             counts.append(f"{artifacts.manual_count} need installing by hand")
@@ -3469,7 +3509,11 @@ class WinMigrateWizard:
                 "completeness; they arrive with whatever needs them"
             )
         if getattr(artifacts, "office_configuration", None):
-            lines.append("  an Office configuration matching the old install was written")
+            lines.append(
+                "  Office comes from your organisation"
+                if getattr(artifacts, "company_managed", False)
+                else "  Office is installed with them, in the edition you had"
+            )
         lines += self._company_lines(artifacts)
         lines.append(f"  Files: {directory}")
         # Both commands, because they are not the same one: the bare command
@@ -3632,6 +3676,11 @@ class WinMigrateWizard:
             return
         self._open_folder(Path(str(artifacts.directory)))
 
+    #: The page is one label above the follow-up list; more than this pushes
+    #: that list, and the buttons, off the bottom of the window.
+    MAX_FAILURES_SHOWN = 3
+    MAX_WARNINGS_SHOWN = 4
+
     def _render_restore_done(self) -> None:
         report = self.restore_report
         if report is None:
@@ -3654,12 +3703,26 @@ class WinMigrateWizard:
                 f"Kept both versions, the old PC's beside yours as "
                 f"\u201c(from the old PC)\u201d: {report.kept_both:,}"
             )
+        if getattr(report, "replaced", 0):
+            lines.append(
+                f"Replaced: {report.replaced:,} (the old ones are in {report.replaced_dir})"
+            )
+        for name, folder in sorted((getattr(report, "relocated", None) or {}).items()):
+            # Not inside "Into:", so said: otherwise that is where it is looked for.
+            lines.append(f"{name} went to: {folder}")
         if report.digest_mismatches:
             lines.append(
                 f"⚠ {len(report.digest_mismatches)} item(s) did not match the backup."
             )
         if report.failures:
-            lines.append(f"⚠ {len(report.failures)} file(s) could not be written.")
+            lines.append(f"⚠ {len(report.failures)} file(s) could not be written:")
+            lines += [
+                f"    {path}: {reason}"
+                for path, reason in report.failures[: self.MAX_FAILURES_SHOWN]
+            ]
+            more = len(report.failures) - self.MAX_FAILURES_SHOWN
+            if more > 0:
+                lines.append(f"    and {more:,} more; the log lists them all")
         # What a restore changed beyond files, in the same place it reports the
         # files. It re-applied Wi-Fi, printers and the rest and then said
         # nothing about it, which is the one thing this tool must not do.
@@ -3668,9 +3731,11 @@ class WinMigrateWizard:
             lines.append("  Windhawk: putting your mods back\u2026 (this can take a minute)")
         lines += self._install_lines()
         lines += self._reinstall_lines(report)
-        for note in report.notes:
-            if note.severity is Severity.WARNING:
-                lines += ["", f"⚠ {note.message}"]
+        warnings = [note for note in report.notes if note.severity is Severity.WARNING]
+        for note in warnings[: self.MAX_WARNINGS_SHOWN]:
+            lines += ["", f"⚠ {note.message}" + (f": {note.detail}" if note.detail else "")]
+        if len(warnings) > self.MAX_WARNINGS_SHOWN:
+            lines += ["", f"⚠ {len(warnings) - self.MAX_WARNINGS_SHOWN} more warning(s) in the log"]
         if report.dry_run:
             lines += ["", "This was a practice run. Nothing was written."]
         if self.log_path is not None:
@@ -3934,8 +3999,17 @@ class WinMigrateWizard:
             self.manifest = payload
             self.data.restore_rows = selection.rows_from_manifest(payload)
             self.data.restore_selected = {r.item_id for r in self.data.restore_rows}
+            self.data.restore_settings = bool(self._record_ids())
             self.data.bundle_open = True
             self._show(Step.RESTORE_SELECT)
+        elif kind == "open-damaged":
+            self.open_bar.stop()
+            if self._offer_salvage(str(payload)):
+                self.open_status.configure(text="Reading what is left of it\u2026")
+                self.open_bar.start(14)
+                self._start_open()
+            else:
+                self._show(Step.SOURCE)
         elif kind == "open-failed":
             self.open_bar.stop()
             # Almost always a mistyped passphrase, so it goes back to the field
@@ -3974,6 +4048,11 @@ class WinMigrateWizard:
             self._show(
                 Step.SOFTWARE if self._software_to_install() else Step.RESTORE_DONE
             )
+        elif kind == "install-settling":
+            self.install_status.configure(text=str(payload))
+        elif kind == "install-settled":
+            if self.restore_report is not None:
+                self.restore_report.applied = payload
         elif kind == "install-line":
             self._install_line(str(payload))
         elif kind == "install-progress":
@@ -4007,7 +4086,7 @@ class WinMigrateWizard:
                               in sorted(payload.counts.items())) or "nothing",
                     f" ({payload.error})" if payload.error else "",
                 )
-            self._settle_after_install()
+            self._restore_windhawk_after_install()
             self._show(Step.RESTORE_DONE)
         elif kind == "install-failed":
             self.install_bar.stop()

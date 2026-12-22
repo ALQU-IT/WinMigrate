@@ -233,13 +233,7 @@ def validate(manifest: dict[str, Any]) -> None:
     for key in REQUIRED_TOP_LEVEL:
         if key not in manifest:
             raise ManifestError(f"manifest is missing required key: {key}")
-    version = str(manifest["schema_version"])
-    major = version.split(".", 1)[0]
-    if major != SCHEMA_VERSION.split(".", 1)[0]:
-        raise ManifestError(
-            f"manifest schema version {version} is not compatible with "
-            f"this build's {SCHEMA_VERSION}"
-        )
+    check_schema_version(manifest["schema_version"])
     if not isinstance(manifest["items"], list):
         raise ManifestError("manifest 'items' must be a list")
     seen: set[str] = set()
@@ -255,6 +249,44 @@ def validate(manifest: dict[str, Any]) -> None:
         seen.add(item["id"])
         if item["category"] not in valid_categories:
             raise ManifestError(f"item {item['id']} has unknown category {item['category']!r}")
+
+
+def check_schema_version(version: Any) -> None:
+    """Raise unless this build reads that version. ``None`` says nothing."""
+    if version is None:
+        return
+    if str(version).split(".", 1)[0] != SCHEMA_VERSION.split(".", 1)[0]:
+        raise ManifestError(
+            f"manifest schema version {version} is not compatible with "
+            f"this build's {SCHEMA_VERSION}"
+        )
+
+
+def drop_unusable_items(manifest: dict[str, Any]) -> list[str]:
+    """Remove the entries :func:`validate` would refuse. Returns what was wrong.
+
+    For a list that arrives after the files are already restored, where
+    refusing all of it for one entry throws away the settings and the report.
+    """
+    if not isinstance(manifest.get("items"), list):
+        manifest["items"] = []
+        return ["the list of items is missing"]
+    faults: list[str] = []
+    kept: list[Any] = []
+    seen: set[str] = set()
+    base = {**dict.fromkeys(REQUIRED_TOP_LEVEL, ""), "schema_version": SCHEMA_VERSION}
+    for item in manifest["items"]:
+        try:
+            validate({**base, "items": [item]})
+            if item["id"] in seen:
+                raise ManifestError(f"duplicate item id: {item['id']}")
+        except ManifestError as exc:
+            faults.append(str(exc))
+            continue
+        seen.add(item["id"])
+        kept.append(item)
+    manifest["items"] = kept
+    return faults
 
 
 def drop_repeated_items(manifest: dict[str, Any]) -> list[str]:

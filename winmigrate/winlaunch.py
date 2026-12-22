@@ -48,6 +48,9 @@ _SECURITY_IMPERSONATION = 2
 _TOKEN_PRIMARY = 1
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _CREATE_NEW_CONSOLE = 0x00000010
+_CREATE_NO_WINDOW = 0x08000000
+_STARTF_USESHOWWINDOW = 0x00000001
+_WAIT_TIMEOUT = 0x00000102
 
 
 def is_windows() -> bool:
@@ -97,132 +100,279 @@ def launch(executable: Path, arguments: list[str]) -> bool:
 
 
 def launch_as_shell_user(executable: Path, arguments: list[str]) -> bool:
-    """Start a program with the desktop owner's token. True when it started.
+    """Start a program with the desktop owner's token. True when it started."""
+    user = ShellUser.borrow()
+    if user is None:
+        return False
+    try:
+        return user.start(executable, arguments)
+    finally:
+        user.close()
+
+
+class ShellUser:
+    """The desktop owner's identity, borrowed to start programs with.
 
     The desktop owner is whoever the shell is running as -- the person at the
     keyboard -- found through the shell window rather than by guessing at a
     session id. Borrowing a token needs SeImpersonatePrivilege, which an
     elevated process has and an ordinary one does not, so this is only ever
     useful in the case it exists for.
+
+    Borrowing and starting are separate because Explorer's own restart needs
+    them to be: once Explorer has been stopped there is no shell to ask.
     """
-    if not is_windows():
-        return False
-    try:
+
+    def __init__(self, token) -> None:
+        self._token = token
+
+    @classmethod
+    def borrow(cls) -> "ShellUser | None":
+        """The desktop owner's token, or None when there is none to be had."""
+        if not is_windows():
+            return None
         import ctypes  # noqa: PLC0415
         from ctypes import wintypes  # noqa: PLC0415
-    except ImportError:  # pragma: no cover -- ctypes is in the standard library
-        return False
+
+        kernel32, advapi32 = _libraries()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        shell_pid = _shell_process_id(user32, wintypes)
+        if not shell_pid:
+            log.info("no shell window, so no user token to borrow")
+            return None
+        process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, shell_pid)
+        if not process:
+            log.info("could not open the shell process: %s", ctypes.get_last_error())
+            return None
+        token = wintypes.HANDLE()
+        try:
+            access = _TOKEN_DUPLICATE | _TOKEN_QUERY | _TOKEN_ASSIGN_PRIMARY
+            if not advapi32.OpenProcessToken(process, access, ctypes.byref(token)):
+                log.info("could not open the shell's token: %s", ctypes.get_last_error())
+                return None
+            duplicate = wintypes.HANDLE()
+            if not advapi32.DuplicateTokenEx(
+                token, _MAXIMUM_ALLOWED, None, _SECURITY_IMPERSONATION,
+                _TOKEN_PRIMARY, ctypes.byref(duplicate),
+            ):
+                log.info("could not duplicate the shell's token: %s", ctypes.get_last_error())
+                return None
+            return cls(duplicate)
+        finally:
+            if token.value:
+                kernel32.CloseHandle(token)
+            kernel32.CloseHandle(process)
+
+    def close(self) -> None:
+        if self._token is not None:
+            _libraries()[0].CloseHandle(self._token)
+            self._token = None
+
+    def start(self, executable: Path, arguments: list[str]) -> bool:
+        """Start a program and leave it running."""
+        started = self._create([str(executable), *arguments], executable, hidden=False)
+        if started is None:
+            return False
+        _libraries()[0].CloseHandle(started[0])
+        return True
+
+    def run(
+        self, command_line: str, executable: Path, timeout: float, cancelled=None
+    ) -> "int | str":
+        """Run a program out of sight and wait. Its exit code, or what went wrong."""
+        import ctypes  # noqa: PLC0415
+        import time  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        started = self._create(command_line, executable, hidden=True)
+        if started is None:
+            return "could not be started as the signed-in user"
+        process, pid = started
+        kernel32 = _libraries()[0]
+        deadline = time.monotonic() + timeout
+        try:
+            while kernel32.WaitForSingleObject(process, 250) == _WAIT_TIMEOUT:
+                stop = cancelled is not None and cancelled()
+                if stop or time.monotonic() > deadline:
+                    # The tree, because what is being waited for is a child of it.
+                    subprocess.run(  # noqa: S603, S607 -- a process this one started
+                        ["taskkill", "/f", "/t", "/pid", str(pid)],
+                        capture_output=True, check=False, timeout=30,
+                        creationflags=_CREATE_NO_WINDOW,
+                    )
+                    return "stopped" if stop else f"timed out after {timeout:.0f}s"
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(process, ctypes.byref(code)):
+                return "its answer could not be read"
+            return int(code.value)
+        finally:
+            kernel32.CloseHandle(process)
+
+    def _create(self, command, executable: Path, hidden: bool):
+        """(process handle, process id), or None. The caller closes the handle."""
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        class STARTUPINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("lpReserved", wintypes.LPWSTR),
+                ("lpDesktop", wintypes.LPWSTR),
+                ("lpTitle", wintypes.LPWSTR),
+                ("dwX", wintypes.DWORD),
+                ("dwY", wintypes.DWORD),
+                ("dwXSize", wintypes.DWORD),
+                ("dwYSize", wintypes.DWORD),
+                ("dwXCountChars", wintypes.DWORD),
+                ("dwYCountChars", wintypes.DWORD),
+                ("dwFillAttribute", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("wShowWindow", wintypes.WORD),
+                ("cbReserved2", wintypes.WORD),
+                ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+                ("hStdInput", wintypes.HANDLE),
+                ("hStdOutput", wintypes.HANDLE),
+                ("hStdError", wintypes.HANDLE),
+            ]
+
+        class PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", wintypes.HANDLE),
+                ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD),
+                ("dwThreadId", wintypes.DWORD),
+            ]
+
+        kernel32, advapi32 = _libraries()
+        create = advapi32.CreateProcessWithTokenW
+        create.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR,
+            wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
+            ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+        ]
+        create.restype = wintypes.BOOL
+        startup = STARTUPINFOW()
+        startup.cb = ctypes.sizeof(STARTUPINFOW)
+        if hidden:
+            startup.dwFlags = _STARTF_USESHOWWINDOW  # and wShowWindow 0: hidden
+        information = PROCESS_INFORMATION()
+        line = command if isinstance(command, str) else " ".join(quote(p) for p in command)
+        try:
+            started = create(
+                self._token, 0, str(executable), ctypes.create_unicode_buffer(line),
+                _CREATE_NEW_CONSOLE, None, str(executable.parent),
+                ctypes.byref(startup), ctypes.byref(information),
+            )
+        except OSError as exc:  # pragma: no cover -- Windows-only failure path
+            log.warning("could not start %s as the user: %s", executable.name, exc)
+            return None
+        if not started:
+            log.info("could not start %s as the user: %s", executable.name,
+                     ctypes.get_last_error())
+            return None
+        kernel32.CloseHandle(information.hThread)
+        return information.hProcess, int(information.dwProcessId)
+
+
+def _libraries():
+    """kernel32 and advapi32, with the calls :class:`ShellUser` makes declared."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-
-    class STARTUPINFOW(ctypes.Structure):
-        _fields_ = [
-            ("cb", wintypes.DWORD),
-            ("lpReserved", wintypes.LPWSTR),
-            ("lpDesktop", wintypes.LPWSTR),
-            ("lpTitle", wintypes.LPWSTR),
-            ("dwX", wintypes.DWORD),
-            ("dwY", wintypes.DWORD),
-            ("dwXSize", wintypes.DWORD),
-            ("dwYSize", wintypes.DWORD),
-            ("dwXCountChars", wintypes.DWORD),
-            ("dwYCountChars", wintypes.DWORD),
-            ("dwFillAttribute", wintypes.DWORD),
-            ("dwFlags", wintypes.DWORD),
-            ("wShowWindow", wintypes.WORD),
-            ("cbReserved2", wintypes.WORD),
-            ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
-            ("hStdInput", wintypes.HANDLE),
-            ("hStdOutput", wintypes.HANDLE),
-            ("hStdError", wintypes.HANDLE),
-        ]
-
-    class PROCESS_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("hProcess", wintypes.HANDLE),
-            ("hThread", wintypes.HANDLE),
-            ("dwProcessId", wintypes.DWORD),
-            ("dwThreadId", wintypes.DWORD),
-        ]
-
-    advapi32.CreateProcessWithTokenW.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR,
-        wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
-        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
-    ]
-    advapi32.CreateProcessWithTokenW.restype = wintypes.BOOL
-    advapi32.DuplicateTokenEx.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, ctypes.c_int,
-        ctypes.c_int, ctypes.POINTER(wintypes.HANDLE),
-    ]
-    advapi32.DuplicateTokenEx.restype = wintypes.BOOL
-    advapi32.OpenProcessToken.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
-    ]
-    advapi32.OpenProcessToken.restype = wintypes.BOOL
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     # Declared rather than left to ctypes' default int conversion: a handle is
     # pointer-sized, and a 64-bit one passed as a C int is a different handle.
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    user32.GetWindowThreadProcessId.argtypes = [
-        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
     ]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.DuplicateTokenEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, ctypes.c_int,
+        ctypes.c_int, ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+    return kernel32, advapi32
 
-    shell_pid = _shell_process_id(user32, wintypes)
-    if not shell_pid:
-        log.info("no shell window, so no user token to borrow")
-        return False
 
-    process = token = duplicate = None
+def command_script(command: list[str], output: Path) -> str:
+    """A batch file that runs ``command`` and sends what it prints to ``output``.
+
+    A batch file has its own rules on top of the program's: ``%`` starts a
+    variable, and ``&``, ``|`` and the rest are syntax outside quotes. So every
+    argument that is not plain is quoted, and an argument no quoting makes safe
+    is refused rather than passed on.
+    """
+    import re  # noqa: PLC0415
+
+    words = []
+    for argument in command:
+        if any(character in argument for character in '"\r\n\x00'):
+            raise ValueError("an argument holds a character a batch file cannot carry")
+        plain = re.fullmatch(r"[\w.:/\\+-]+", argument, re.ASCII)
+        # A backslash before the closing quote would escape it.
+        tail = "\\" if argument.endswith("\\") and not plain else ""
+        words.append((argument if plain else f'"{argument}{tail}"').replace("%", "%%"))
+    where = str(output).replace("%", "%%")
+    return (
+        "@echo off\r\nchcp 65001 >nul\r\n"
+        f'{" ".join(words)} >"{where}" 2>&1\r\n'
+        "exit /b %errorlevel%\r\n"
+    )
+
+
+def run_as_shell_user(command: list[str], folder: Path, timeout: float, cancelled=None):
+    """Run a command as the desktop's owner and wait for it.
+
+    For the few things that go wrong *because* this process is elevated: a
+    network drive only the elevated session can see, a package that refuses to
+    install as administrator. ``folder`` is somewhere both of them can reach.
+
+    Returns a :class:`~winmigrate.util.process.CommandResult`, or None when it
+    could not even be tried.
+    """
+    import os  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    import uuid  # noqa: PLC0415
+
+    from .util import process  # noqa: PLC0415
+
+    user = ShellUser.borrow()
+    if user is None:
+        return None
+    # Made by hand rather than with tempfile, whose folders are closed to
+    # everybody but their creator -- the elevated half of the account.
+    work = folder / f"WinMigrate-run-{uuid.uuid4().hex}"
     try:
-        process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, shell_pid)
-        if not process:
-            log.info("could not open the shell process: %s", ctypes.get_last_error())
-            return False
-        token = wintypes.HANDLE()
-        access = _TOKEN_DUPLICATE | _TOKEN_QUERY | _TOKEN_ASSIGN_PRIMARY
-        if not advapi32.OpenProcessToken(process, access, ctypes.byref(token)):
-            log.info("could not open the shell's token: %s", ctypes.get_last_error())
-            return False
-        duplicate = wintypes.HANDLE()
-        if not advapi32.DuplicateTokenEx(
-            token, _MAXIMUM_ALLOWED, None, _SECURITY_IMPERSONATION,
-            _TOKEN_PRIMARY, ctypes.byref(duplicate),
-        ):
-            log.info("could not duplicate the shell's token: %s", ctypes.get_last_error())
-            return False
-
-        startup = STARTUPINFOW()
-        startup.cb = ctypes.sizeof(STARTUPINFOW)
-        information = PROCESS_INFORMATION()
-        command = ctypes.create_unicode_buffer(
-            " ".join(quote(part) for part in [str(executable), *arguments])
-        )
-        started = advapi32.CreateProcessWithTokenW(
-            duplicate, 0, str(executable), command, _CREATE_NEW_CONSOLE,
-            None, str(executable.parent), ctypes.byref(startup), ctypes.byref(information),
-        )
-        if not started:
-            log.info("could not start %s as the user: %s", executable.name,
-                     ctypes.get_last_error())
-            return False
-        kernel32.CloseHandle(information.hProcess)
-        kernel32.CloseHandle(information.hThread)
-        return True
-    except OSError as exc:  # pragma: no cover -- Windows-only failure path
-        log.warning("could not start %s as the user: %s", executable.name, exc)
-        return False
+        work.mkdir(parents=True)
+        output = work / "output.txt"
+        script = work / "run.cmd"
+        script.write_text(command_script(command, output), encoding="utf-8", newline="")
+        shell = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "cmd.exe"
+        answer = user.run(f'"{shell}" /d /c ""{script}""', shell, timeout, cancelled)
+        printed = process.decode(output.read_bytes()) if output.is_file() else ""
+        if isinstance(answer, str):
+            return process.CommandResult(command, None, printed, error=answer)
+        return process.CommandResult(command, answer, printed)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.warning("could not run %s as the signed-in user: %s", command[0], exc)
+        return None
     finally:
-        for handle in (duplicate, token):
-            if handle is not None and getattr(handle, "value", None):
-                kernel32.CloseHandle(handle)
-        if process:
-            kernel32.CloseHandle(process)
+        user.close()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def shell_user_profile() -> Path | None:

@@ -134,22 +134,6 @@ def test_reactivation_steps_follow_the_captured_licence_type(tmp_path: Path):
     assert reinstall.office_reactivation_steps(None) == []
 
 
-def test_winget_import_is_invoked_with_flags_that_survive_one_bad_package(tmp_path: Path):
-    recorded = {}
-
-    def fake_runner(command, timeout=None, input_text=None):
-        recorded["command"] = command
-        return CommandResult(command, 0, stdout="done")
-
-    import_file = tmp_path / "winget-import.json"
-    import_file.write_text("{}", encoding="utf-8")
-    result = reinstall.run_winget_import(import_file, runner=fake_runner)
-    assert result.ok
-    assert "--ignore-unavailable" in recorded["command"]
-    assert "--accept-package-agreements" in recorded["command"]
-    assert str(import_file) in recorded["command"]
-
-
 def test_office_setup_is_invoked_with_the_configure_switch(tmp_path: Path):
     recorded = {}
 
@@ -283,142 +267,6 @@ def test_a_manifest_entry_with_a_newline_cannot_break_the_manual_table(tmp_path)
     assert "| Line1 Line2 \\| x | 1 | P |" in rows
 
 
-# --- installing without ninety-seven windows --------------------------------
-HELP_WITH_SILENT = """
-Downloads and installs packages from a previously exported file.
-
-usage: winget import [-i] <import-file> [<options>]
-
-The following arguments are available:
-  -i,--import-file          File describing the packages to install
-
-The following options are available:
-  --ignore-unavailable      Suppress errors for unavailable packages
-  --ignore-versions         Ignore the versions in the import file
-  --no-upgrade              Skip packages already installed
-  --accept-package-agreements
-  --accept-source-agreements
-  --disable-interactivity   Disable interactive prompts
-  --silent                  Request silent installation of packages
-"""
-
-HELP_WITHOUT_SILENT = HELP_WITH_SILENT.replace(
-    "  --silent                  Request silent installation of packages\n", ""
-)
-
-HELP_WITHOUT_IGNORE_VERSIONS = HELP_WITH_SILENT.replace(
-    "  --ignore-versions         Ignore the versions in the import file\n", ""
-)
-
-
-def helping(text: str, ok: bool = True):
-    def runner(argv, timeout=None):
-        assert argv[:2] == ["winget", "import"]
-        return CommandResult(
-            command=list(argv), returncode=0 if ok else 1, stdout=text if ok else ""
-        )
-
-    return runner
-
-
-def test_the_installers_are_asked_to_be_quiet_when_winget_allows_it(tmp_path: Path):
-    """--disable-interactivity silences winget's own prompts and nothing else:
-    every installer it runs is then free to put a window on the screen, ask
-    where to install, and offer a toolbar. Ninety-seven of those over an hour
-    is not an unattended migration."""
-    command = reinstall.import_command(tmp_path / "x.json", helping(HELP_WITH_SILENT))
-
-    assert "--silent" in command
-    assert "--disable-interactivity" in command
-
-
-def test_a_winget_that_does_not_take_the_flag_is_not_given_it(tmp_path: Path):
-    """Passing an option winget does not know is not a degraded install -- it
-    is a usage error before the first package, so nothing installs at all."""
-    command = reinstall.import_command(tmp_path / "x.json", helping(HELP_WITHOUT_SILENT))
-
-    assert "--silent" not in command
-    # And everything that made it work before is still there.
-    assert command[:4] == ["winget", "import", "-i", str(tmp_path / "x.json")]
-
-
-def test_a_winget_that_cannot_answer_gets_the_command_that_always_worked(tmp_path: Path):
-    """Missing, broken, or a version that says nothing useful: the import still
-    runs, exactly as it did before there was a flag to ask about."""
-    command = reinstall.import_command(tmp_path / "x.json", helping("", ok=False))
-
-    assert "--silent" not in command
-
-
-def test_the_flag_is_looked_for_by_name_rather_than_by_prose():
-    """Option names are not translated. Looking for the flag itself is what
-    makes this work on a machine running Windows in any language."""
-    assert reinstall.supports_silent(helping(HELP_WITH_SILENT)) is True
-    assert reinstall.supports_silent(helping(HELP_WITHOUT_SILENT)) is False
-    # Prose about silence is not the flag.
-    assert reinstall.supports_silent(helping("installs packages silently")) is False
-
-
-def test_the_import_does_not_insist_on_the_versions_that_were_installed(tmp_path: Path):
-    """Without this the import installs nothing at all, and says so package by
-    package in a way that looks like the packages are gone.
-
-    winget export writes down the version each package was at; winget import
-    then demands exactly that version. The community repository does not keep
-    old manifests, so a few weeks later every version in the file is one nobody
-    can install, and the whole import fails at once:
-
-        No version found matching: 8.8.1
-        Search failed for: Notepad++.Notepad++
-
-    Somebody moving to a new machine is not trying to reproduce last year's
-    build of Notepad++; they are trying to get Notepad++ back.
-    """
-    command = reinstall.import_command(tmp_path / "x.json", helping(HELP_WITH_SILENT))
-
-    assert "--ignore-versions" in command
-
-
-def test_a_winget_without_that_flag_is_not_given_it_either(tmp_path: Path):
-    """Same reasoning as --silent: an unknown option is a usage error before
-    the first package, so offering it to a winget that has never heard of it
-    trades a partial install for no install."""
-    command = reinstall.import_command(
-        tmp_path / "x.json", helping(HELP_WITHOUT_IGNORE_VERSIONS)
-    )
-
-    assert "--ignore-versions" not in command
-    # And the rest of the command is untouched by its absence.
-    assert "--silent" in command
-    assert "--ignore-unavailable" in command
-
-
-def test_the_flags_are_worked_out_from_one_reading_of_the_help(tmp_path: Path):
-    """winget is not quick to start. Asking it the same question once per flag
-    puts a pause in front of the install for each one, and every extra flag
-    would make it worse."""
-    calls = []
-
-    def counting(argv, timeout=None):
-        calls.append(list(argv))
-        return CommandResult(command=list(argv), returncode=0, stdout=HELP_WITH_SILENT)
-
-    reinstall.import_command(tmp_path / "x.json", counting)
-    assert len(calls) == 1
-
-
-def test_a_winget_that_cannot_answer_still_gets_a_command_that_runs(tmp_path: Path):
-    """Missing, broken, or too old to describe itself. The import must still be
-    the command that worked before any of these flags existed."""
-    command = reinstall.import_command(tmp_path / "x.json", helping("", ok=False))
-
-    assert command == [
-        "winget", "import", "-i", str(tmp_path / "x.json"),
-        "--accept-source-agreements", "--accept-package-agreements",
-        "--ignore-unavailable", "--disable-interactivity",
-    ]
-
-
 def test_what_came_with_windows_is_neither_counted_nor_written_down(tmp_path: Path):
     """The scan flags these and takes them out of the winget import. The report
     has to agree, or it promises 99 reinstalls for an import file holding 97 --
@@ -499,30 +347,6 @@ def test_a_shape_winget_did_not_write_costs_the_report_nothing(export):
     field here must not cost the user the restore report, which is where the
     follow-up list lives."""
     reinstall.without_versions(export)
-
-
-def test_a_declined_flag_is_logged_with_what_it_costs(caplog):
-    """A log line saying an option was refused reads like a fault. Most of the
-    time it is not one -- winget still installs the same packages without
-    asking the same questions -- and somebody reading the log after a migration
-    deserves to know which kind of line they are looking at."""
-    import logging
-
-    with caplog.at_level(logging.INFO, logger="winmigrate.reinstall"):
-        reinstall.accepted_flags(helping("  --ignore-unavailable\n"))
-
-    text = "\n".join(record.getMessage() for record in caplog.records)
-    assert "--silent" in text
-    # Not just "does not accept": what follows from it.
-    assert "disable-interactivity" in text
-    assert "will not" in text and "ask questions" in text
-
-
-def test_every_optional_flag_can_say_what_its_absence_costs():
-    """A flag added to the list without a note logs a refusal and no reason,
-    which is the line that started this."""
-    for flag in reinstall.OPTIONAL_FLAGS:
-        assert flag in reinstall.FLAG_CONSEQUENCES, flag
 
 
 # --- the login programs, for an install run from the command line ----------

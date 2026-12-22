@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -55,29 +56,6 @@ class Result:
     @property
     def ok(self) -> bool:
         return self.outcome is not Outcome.FAILED
-
-
-@dataclass(slots=True)
-class ApplyReport:
-    results: list[Result] = field(default_factory=list)
-
-    def add(self, result: Result) -> None:
-        self.results.append(result)
-        log.info("%s %s: %s %s", result.kind, result.name, result.outcome.value, result.detail)
-
-    def counts(self) -> dict[str, int]:
-        counts = {outcome.value: 0 for outcome in Outcome}
-        for result in self.results:
-            counts[result.outcome.value] += 1
-        return counts
-
-    @property
-    def applied(self) -> int:
-        return sum(1 for r in self.results if r.outcome is Outcome.APPLIED)
-
-    @property
-    def failures(self) -> list[Result]:
-        return [r for r in self.results if r.outcome is Outcome.FAILED]
 
 
 # --- Wi-Fi -----------------------------------------------------------------
@@ -111,10 +89,21 @@ def apply_wifi(profile_dir: Path, runner=process.run) -> list[Result]:
             continue
         if completed.returncode == 0:
             results.append(Result("wifi", name, Outcome.APPLIED))
+            # Windows has it now, and the file is the network's password in
+            # plain text. Leaving that for somebody to remember is leaving it.
+            try:
+                path.unlink()
+            except OSError:
+                log.warning("could not delete %s after adding the network", path, exc_info=True)
+                results[-1].detail = f"delete {path} yourself: it contains the network's password"
         else:
             results.append(
                 Result("wifi", name, Outcome.FAILED, _first_line(completed.stderr or completed.stdout))
             )
+    try:
+        profile_dir.rmdir()  # only ever an empty one
+    except OSError:
+        pass
     return results
 
 
@@ -190,6 +179,26 @@ def _safe_argument(text: str) -> bool:
 
 
 # --- mapped drives ---------------------------------------------------------
+def desktop_runner(env):
+    """How to run a command so that its result belongs to the desktop's owner.
+
+    A drive mapped by an elevated process exists in the elevated session only:
+    Windows keeps two sets of them for one account, and File Explorer shows
+    the other one. The report said "applied" and there was no drive.
+    """
+    from . import winlaunch  # noqa: PLC0415
+
+    if not touches_machine(env) or not winlaunch.is_elevated():
+        return process.run
+
+    def runner(command: list[str], timeout: int = process.DEFAULT_TIMEOUT):
+        folder = env.appdata_local() / "Temp"
+        result = winlaunch.run_as_shell_user(command, folder, timeout)
+        return process.run(command, timeout=timeout) if result is None else result
+
+    return runner
+
+
 def apply_mapped_drives(record: dict[str, Any], runner=process.run) -> list[Result]:
     """Re-map the network drives, persistently, without credentials.
 
@@ -291,6 +300,8 @@ def drive_problem(output: str | None) -> str:
 #: that could not be recovered from memory anyway.
 MERGED_VARS = frozenset({"path"})
 
+MACHINE_ENVIRONMENT_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+
 MACHINE_OWNED_VARS = frozenset(
     {"path", "temp", "tmp", "windir", "systemroot", "systemdrive", "username",
      "userprofile", "userdomain", "computername", "homedrive", "homepath",
@@ -343,6 +354,24 @@ def apply_environment(record: dict[str, Any], env=None) -> list[Result]:
     return results
 
 
+def retry_path(path: str, applied: list[Result], env=None) -> list[Result]:
+    """The PATH entries whose folder was not here before the install.
+
+    Asked too early the first time, like :func:`retry_startup`. Returns the
+    whole answer again when something changed, since one line names them all,
+    and nothing otherwise.
+    """
+    pending = [
+        result.name for result in applied
+        if result.kind == "env" and result.outcome is Outcome.SKIPPED
+        and result.name.lower() == "path entry"
+    ]
+    if not pending:
+        return []
+    fresh = apply_environment({"variables": {pending[0].removesuffix(" entry"): path}}, env)
+    return fresh if any(result.outcome is Outcome.APPLIED for result in fresh) else []
+
+
 # --- the taskbar and the desktop -------------------------------------------
 def taskbar_pins_present(env, destination: Path | None = None) -> bool:
     """Are the shortcut files the taskbar pins point at actually in place?
@@ -387,6 +416,7 @@ def apply_shell_layout(
     start_menu: dict[str, Any] | None,
     env=None,
     destination: Path | None = None,
+    refresh: bool = False,
 ) -> list[Result]:
     """Put the taskbar and desktop layout back, and let Explorer see it.
 
@@ -401,6 +431,9 @@ def apply_shell_layout(
 
     And the taskbar pins are written only when the shortcuts they name are
     where Explorer will look for them. See :func:`taskbar_pins_present`.
+
+    ``refresh`` says that something else was written that Explorer only reads
+    when it starts, so that it is restarted once, for all of it.
     """
     if env is None:  # pragma: no cover -- the live path
         from .platform_win import Environment  # noqa: PLC0415
@@ -437,11 +470,26 @@ def apply_shell_layout(
             _write_blobs(env, DESKTOP_BAG_KEY, desktop, "your desktop icons", None)
         )
     if start_menu is not None:
-        results.append(_check_start_menu(start_menu, windows_build(env)))
+        results.append(_put_back_start_menu(start_menu, windows_build(env), env))
 
-    if any(result.outcome is Outcome.APPLIED for result in results):
+    if refresh or any(result.outcome is Outcome.APPLIED for result in results):
         results.append(_restart_explorer(env))
     return results
+
+
+#: The preferences Explorer reads once, when it starts.
+EXPLORER_SLOTS = frozenset({"explorer", "desktop_icons", "theme", "accent_colour"})
+
+
+def explorer_reads(applied: list[Result]) -> bool:
+    """Was anything put back that only shows once Explorer has restarted?"""
+    from .scan.personalization import SETTINGS  # noqa: PLC0415
+
+    titles = {setting.title for setting in SETTINGS if setting.slot in EXPLORER_SLOTS}
+    return any(
+        result.kind == "setting" and result.outcome is Outcome.APPLIED and result.name in titles
+        for result in applied
+    )
 
 
 def _write_blobs(env, key: str, record: dict[str, Any], what: str, allowed) -> Result:
@@ -484,39 +532,38 @@ def _write_blobs(env, key: str, record: dict[str, Any], what: str, allowed) -> R
     return Result("layout", what, Outcome.APPLIED, f"{written} value(s)")
 
 
-def _check_start_menu(record: dict[str, Any], build: str) -> Result:
-    """The Start menu layout travels as a file; this decides whether it stays.
+def _put_back_start_menu(record: dict[str, Any], build: str, env) -> Result:
+    """Put the old Start menu's file in place, on the Windows it came from.
 
-    The file has already been written by the time this runs, because it is an
-    ordinary member of the bundle. What happens here is the judgement: on a
-    different Windows release it is moved aside rather than left in place.
+    The restore leaves it beside the one that is here, under another name. On a
+    different Windows release it stays there. This machine's own is never
+    lost: it is kept next to the new one.
     """
+    from .scan.shell import START_LAYOUT_STAGED  # noqa: PLC0415
+
+    what = "your Start menu"
     came_from = str(record.get("windows_build") or "").strip()
     if not build or not came_from:
-        return Result("layout", "your Start menu", Outcome.SKIPPED,
+        return Result("layout", what, Outcome.SKIPPED,
                       "cannot tell which Windows release this came from")
     if came_from != build:
-        path = record.get("restored_path")
-        moved = _move_aside(Path(str(path))) if path else False
         return Result(
-            "layout", "your Start menu", Outcome.SKIPPED,
-            f"it came from Windows build {came_from} and this is {build}"
-            + ("; the file was set aside" if moved else ""),
+            "layout", what, Outcome.SKIPPED,
+            f"it came from Windows build {came_from} and this is {build}, which keeps "
+            "it in a different form",
         )
-    return Result("layout", "your Start menu", Outcome.APPLIED,
-                  f"same Windows release ({build})")
-
-
-def _move_aside(path: Path) -> bool:
-    """Rename a restored file out of the way. Never raises."""
+    target = Path(str(record.get("restored_path") or ""))
+    staged = target.with_name(START_LAYOUT_STAGED) if target.name else target
+    if not target.name or not staged.is_file():
+        return Result("layout", what, Outcome.SKIPPED, "its file was not restored")
     try:
-        if not path.is_file():
-            return False
-        path.replace(path.with_suffix(path.suffix + ".from-other-windows"))
-        return True
-    except OSError as exc:  # noqa: BLE001
-        log.info("could not set aside %s: %s", path, exc)
-        return False
+        if target.is_file():
+            os.replace(target, target.with_name(target.name + ".before-winmigrate"))
+        os.replace(staged, target)
+    except OSError as exc:
+        return Result("layout", what, Outcome.FAILED, f"its file could not be replaced: {exc}")
+    _start_menu_restart(env)
+    return Result("layout", what, Outcome.APPLIED, f"same Windows release ({build})")
 
 
 #: Where the taskbar waits for the programs on it, inside the install folder.
@@ -632,7 +679,17 @@ EXPLORER_WAIT_SECONDS = 1.0
 EXPLORER_ATTEMPTS = 5
 
 
-def _restart_explorer(env, runner=process.run, pause=None, starter=process.spawn) -> Result:
+def _start_menu_restart(env, runner=process.run) -> None:
+    """End the Start menu's own process, which Windows starts again by itself.
+
+    It reads its layout when it starts and writes it back while it runs, so a
+    file replaced underneath it is a file it undoes.
+    """
+    if touches_machine(env):
+        runner(["taskkill", "/f", "/im", "StartMenuExperienceHost.exe"], timeout=30)
+
+
+def _restart_explorer(env, runner=process.run, pause=None, starter=None) -> Result:
     """Restart Explorer so the taskbar shows what was just written.
 
     Without this none of it is visible until the next sign-in, and a migration
@@ -670,6 +727,29 @@ def _restart_explorer(env, runner=process.run, pause=None, starter=process.spawn
     # dying Explorer answered yes, nothing was started, and the desktop then
     # vanished for good: what happened after the install on a real migration.
     before = _explorer_pids(runner)
+    # An elevated process that starts Explorer can end up with an elevated
+    # Explorer, and then everything opened from the desktop runs as
+    # administrator. So it is started as the desktop's owner -- whose token can
+    # only be borrowed while there still is a desktop.
+    owner = None
+    if starter is None:
+        from . import winlaunch  # noqa: PLC0415
+
+        owner = winlaunch.ShellUser.borrow() if winlaunch.is_elevated() else None
+        explorer = Path(env.environ.get("WINDIR") or r"C:\Windows") / "explorer.exe"
+
+        def starter(command: list[str]) -> None:
+            if owner is None or not owner.start(explorer, []):
+                process.spawn(command)
+    try:
+        return _cycle_explorer(before, runner, pause, starter)
+    finally:
+        if owner is not None:
+            owner.close()
+
+
+def _cycle_explorer(before: set[int], runner, pause, starter) -> Result:
+    """End Explorer, and do not return until there is a new one -- or say so."""
     runner(["taskkill", "/f", "/im", "explorer.exe"], timeout=30)
     for _wait in range(EXPLORER_EXIT_POLLS):
         if not (_explorer_pids(runner) & before):
@@ -1003,7 +1083,8 @@ def apply_browser_profiles(record: dict[str, Any], destination: Path) -> list[Re
     complete on disk and invisible in the browser -- which is what "it only
     copied one of my two profiles" is.
 
-    Merged, never overwritten, and this is the whole design. The file on the
+    Merged, never overwritten, and this is the whole design. A file that is
+    there and cannot be read is left alone for the same reason. The file on the
     new machine belongs to the browser already installed on it: it holds that
     browser's own profiles, its settings, and the wrapped key for its password
     store. Dropping the old machine's copy over it would take all of that away,
@@ -1029,14 +1110,21 @@ def apply_browser_profiles(record: dict[str, Any], destination: Path) -> list[Re
     # "browser profiles for Brave".
     label = f"profiles for {label}"
     try:
-        state = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        state = json.loads(target.read_bytes().decode("utf-8"))
         if not isinstance(state, dict):
-            state = {}
-    except (OSError, json.JSONDecodeError):
-        # No browser installed yet, or a file we cannot read. A new one holding
-        # only the profile list is still correct: Chromium fills in the rest,
-        # and there is nothing here to lose.
+            raise ValueError("it is not what a browser writes")
+    except FileNotFoundError:
+        # No browser has run here yet. A new file holding only the profile list
+        # is correct: Chromium fills in the rest.
         state = {}
+    except (OSError, ValueError) as exc:
+        # There, and not readable -- open in the browser, or damaged. It holds
+        # the key to this browser's saved passwords and cookies, so writing a
+        # fresh one over it would lose them for good.
+        log.warning("could not read %s", target, exc_info=True)
+        return [Result("browser", label, Outcome.FAILED,
+                       f"the browser's own list could not be read, so it was left alone "
+                       f"({type(exc).__name__}); close the browser and restore again")]
 
     section = state.setdefault("profile", {})
     if not isinstance(section, dict):
@@ -1089,7 +1177,10 @@ def apply_browser_profiles(record: dict[str, Any], destination: Path) -> list[Re
                        "the browser's list already matches what was restored")]
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        # Whole or not at all, for the same reason it is not overwritten.
+        temporary = target.with_name("Local State.winmigrate-part")
+        temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(temporary, target)
     except OSError as exc:
         return [Result("browser", label, Outcome.FAILED, str(exc))]
     parts = []
@@ -1520,6 +1611,10 @@ def _merge_variable(env, name: str, incoming: str) -> list[Result]:
     # The process PATH carries the machine half as well, so an entry already
     # provided system-wide is not worth adding to the user's own.
     present |= {entry.lower() for entry in _split_path(env.environ.get("PATH", ""))}
+    # Asked of the registry too: this process's own copy was taken when it
+    # started, and an installer may have added to it since.
+    machine = env.read_registry_value("HKLM", MACHINE_ENVIRONMENT_KEY, "Path")
+    present |= {entry.lower() for entry in _split_path(machine if isinstance(machine, str) else "")}
 
     added: list[str] = []
     dropped: list[str] = []
@@ -1752,7 +1847,7 @@ def _apply_windhawk_files(archive: Path, install, env, runner) -> Result:
 
 
 # --- program settings kept in the registry -----------------------------------
-def apply_app_registry(path: Path, env=None) -> Result:
+def apply_app_registry(path: Path, env=None, moved: "tuple[Any, Any] | None" = None) -> Result:
     """Write one vendor's registry settings back, value by value.
 
     The file comes out of a bundle, so it is checked as it is read: only under
@@ -1760,6 +1855,9 @@ def apply_app_registry(path: Path, env=None) -> Result:
     only key and value names that are not secrets, and only the six value
     types. Values already on this machine are overwritten -- the point is the
     old machine's settings -- and nothing is ever deleted.
+
+    ``moved`` is the old machine's profile folder and this one's: a program's
+    "last folder used" is of no use naming a user this machine does not have.
     """
     from .scan import appregistry as reg  # noqa: PLC0415
 
@@ -1794,6 +1892,8 @@ def apply_app_registry(path: Path, env=None) -> Result:
             value = reg.decode(str(typed[0]), typed[1])
             if value is None:
                 continue
+            if moved is not None and moved[0] and isinstance(value, (str, list)):
+                value = pathutil.translate(value, moved[0], moved[1])
             try:
                 ok = env.write_registry_typed("HKCU", key, value_name, str(typed[0]), value)
             except Exception:  # noqa: BLE001 -- one value must not cost the rest

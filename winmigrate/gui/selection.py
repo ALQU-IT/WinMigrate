@@ -170,27 +170,3 @@ def rows_from_manifest(manifest: dict) -> list[Row]:
             )
         )
     return sorted(rows, key=lambda row: (row.category, row.title.lower()))
-
-
-def restore_target_of(manifest: dict, item_id: str) -> str:
-    """Where the manifest says an item goes, for the confirmation page."""
-    for item in manifest.get("items", []):
-        if isinstance(item, dict) and item.get("id") == item_id:
-            spec = item.get("restore")
-            if isinstance(spec, dict):
-                return str(spec.get("target", ""))
-    return ""
-
-
-def followups_in(manifest: dict) -> list[tuple[str, str]]:
-    """``(title, why)`` for each thing the restore cannot finish itself.
-
-    The whole design stops at anything needing a person's identity -- account
-    sign-ins, licence activation -- so this list is the actual output of a
-    restore, not a footnote to it.
-    """
-    found: list[tuple[str, str]] = []
-    for raw in manifest.get("followups", []):
-        if isinstance(raw, dict):
-            found.append((str(raw.get("title", "")), str(raw.get("why", ""))))
-    return found
