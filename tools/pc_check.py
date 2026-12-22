@@ -249,6 +249,7 @@ class Check:
 
     def as_signed_in_user(self) -> str:
         from winmigrate import winlaunch  # noqa: PLC0415
+        from winmigrate.gui import elevate  # noqa: PLC0415
 
         result = winlaunch.run_as_shell_user(["whoami", "/groups"], self.work, 30)
         if result is None:
@@ -256,6 +257,8 @@ class Check:
                 raise Skipped("nobody is signed in to a desktop here")
             raise AssertionError("it could not be tried")
         # The level's number, because its name is translated.
+        if elevate._elevation_type() == 1 and "S-1-16-12288" in result.stdout:
+            raise Skipped("no administrator prompts here: the desktop has the rights itself")
         if result.returncode != 0 or "S-1-16-8192" not in result.stdout:
             raise AssertionError(f"ended with {result.returncode}: {result.stdout}{result.stderr}")
         left = [path.name for path in self.work.glob("WinMigrate-run-*")]

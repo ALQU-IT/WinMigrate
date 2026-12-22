@@ -153,3 +153,26 @@ def test_variable_names_are_matched_whatever_their_case():
 
 def test_a_trailing_backslash_does_not_swallow_the_closing_quote():
     assert quote("D:\\My Files\\") == '"D:\\My Files\\\\"'
+
+
+def test_a_backup_does_not_stop_because_its_output_goes_to_a_file(tmp_path):
+    """Redirected on Windows, stdout is cp1252, and the plan has a tick mark."""
+    import os
+    import subprocess
+    import sys
+
+    profile = tmp_path / "somebody"
+    (profile / "Documents").mkdir(parents=True)
+    (profile / "Documents" / "a.txt").write_text("hello", encoding="utf-8")
+    secret = tmp_path / "secret.txt"
+    secret.write_text(PASSPHRASE, encoding="utf-8")
+    bundle = tmp_path / "b.dat"
+    done = subprocess.run(
+        [sys.executable, "-m", "winmigrate", "capture", "--profile-root", str(profile),
+         "-o", str(bundle), "--yes", "--no-vss", "--no-software", "--no-passwords",
+         "--passphrase-file", str(secret)],
+        capture_output=True, check=False,
+        env={**os.environ, "PYTHONIOENCODING": "cp1252", "WINMIGRATE_ALLOW_NON_WINDOWS": "1"},
+    )
+    assert done.returncode == 0, done.stderr.decode("cp1252")
+    assert bundle.is_file()
