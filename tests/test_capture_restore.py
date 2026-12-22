@@ -1354,9 +1354,9 @@ def test_a_backup_that_lists_an_item_twice_still_restores(
     )
 
     destination = tmp_path / "new"
-    report = restore_mod.restore(
-        RestoreOptions(bundle=bundle, passphrase=PASSPHRASE, destination=destination)
-    )
+    report = restore_mod.restore(RestoreOptions(
+        bundle=bundle, passphrase=PASSPHRASE, destination=destination, apply_settings=False,
+    ))
 
     assert (destination / "WinMigrate-WiFi" / "Wi-Fi-Alise.xml").is_file()
     assert any("listed 1 item(s) twice" in note.message for note in report.notes)

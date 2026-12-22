@@ -10,10 +10,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from winmigrate import apply as apply_mod
 from winmigrate.apply import Outcome
 from winmigrate.platform_win import Environment
 from winmigrate.util.process import CommandResult
+
+
+@pytest.fixture(autouse=True)
+def _nobody_is_told(monkeypatch):
+    """Every open program on the computer would hear about made-up variables."""
+    monkeypatch.setattr(apply_mod, "_broadcast_environment_change", lambda: None)
 
 
 def recording_runner(fail_on: str = "", explode_on: str = ""):
