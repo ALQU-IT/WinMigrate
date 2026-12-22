@@ -107,6 +107,7 @@ can refer back to a preview.
 | `skipped` | Grouped accounting of what was left out beneath this item, with bytes and file counts. |
 | `restore` | `target` (may contain `%USERPROFILE%`), `strategy`, `requires_elevation`, notes. |
 | `digest`, `digest_algo` | Filled in by the package stage; `sha256` or `sha256-tree-v1`. |
+| `damaged_files` | Files a read error cut short, relative to the item. They are in the bundle at full length with the unreadable part as zero bytes, and the digest covers that. Absent when there are none. |
 | `record` | Payload for `kind: record` items (software inventory, Office installation, sync-root detail). |
 | `record_public` | Whether that payload may appear in the plaintext sidecar. Off by default. |
 | `notes` | Severity-tagged messages shown in the preview and the restore report. |

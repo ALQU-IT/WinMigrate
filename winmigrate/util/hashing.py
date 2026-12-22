@@ -53,7 +53,9 @@ def tree_digest(entries: Iterable[tuple[str, str]]) -> str:
     """Combine ``(relative_posix_path, sha256hex)`` pairs into a tree digest."""
     digest = hashlib.sha256()
     for rel, file_hash in sorted(entries, key=lambda item: item[0]):
-        digest.update(f"{file_hash}  {rel}\n".encode())
+        # Windows allows a file name that is not valid text (half of a surrogate
+        # pair). It cannot be encoded strictly, and must not stop a backup.
+        digest.update(f"{file_hash}  {rel}\n".encode("utf-8", "surrogatepass"))
     return digest.hexdigest()
 
 

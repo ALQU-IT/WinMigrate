@@ -50,6 +50,14 @@ class SkipEvent:
 
 
 @dataclass(slots=True)
+class EmptyFolder:
+    """A folder with nothing in it to capture, so no file would bring it back."""
+
+    path: Path
+    relative: str
+
+
+@dataclass(slots=True)
 class TreeMeasurement:
     """What a walk of one tree found."""
 
@@ -137,7 +145,7 @@ def measure_tree(
         if isinstance(event, CaptureFile):
             measurement.size_bytes += event.size
             measurement.file_count += 1
-        else:
+        elif isinstance(event, SkipEvent):
             accumulator.add(
                 event.reason,
                 str(event.attributed_to),
@@ -170,7 +178,7 @@ def walk_tree(
     *,
     relative_base: os.PathLike[str] | str | None = None,
     measurement: TreeMeasurement | None = None,
-) -> Iterator[CaptureFile | SkipEvent]:
+) -> Iterator[CaptureFile | SkipEvent | EmptyFolder]:
     """Yield what a tree contains, decision by decision.
 
     This is the single implementation of the capture rules. The preview counts
@@ -215,6 +223,10 @@ def walk_tree(
         if measurement is not None:
             measurement.dir_count += 1
 
+        # Stays true while all there is in here is junk that is left out, a
+        # desktop.ini for instance. Anything else that is skipped has its own
+        # reason, and an empty folder in its place would be misleading.
+        empty = current != root_path
         for entry in entries:
             # Built from the canonical parent, never from ``entry.path``: the
             # directory was opened through pathutil.extended(), so entry.path
@@ -229,6 +241,7 @@ def walk_tree(
                 is_dir = entry.is_dir(follow_symlinks=False)
                 stat_result = entry.stat(follow_symlinks=False)
             except OSError:
+                empty = False
                 yield SkipEvent(
                     reason=SkipReason.UNREADABLE,
                     path=path,
@@ -243,6 +256,7 @@ def walk_tree(
             if config.skip_synced:
                 containing = syncroots_mod.find_root_for(str(path), sync_roots)
                 if containing is not None:
+                    empty = False
                     # Bytes are attributed to the sync root itself (measured
                     # once by syncroots.measure) so they are not counted twice.
                     yield SkipEvent(
@@ -258,6 +272,7 @@ def walk_tree(
             if config.is_excluded(relative, entry.name):
                 regenerable = is_dir and config.is_regenerable(entry.name)
                 reason = SkipReason.REGENERABLE if regenerable else SkipReason.EXCLUDED
+                empty = empty and not is_dir
                 size, files = _measure_raw(path, config) if is_dir else (stat_result.st_size, 1)
                 yield SkipEvent(
                     reason=reason,
@@ -274,6 +289,7 @@ def walk_tree(
                 )
                 continue
 
+            empty = False
             tag = getattr(stat_result, "st_reparse_tag", 0)
             if is_link(attributes, tag) and not config.follow_reparse_points:
                 yield SkipEvent(
@@ -311,6 +327,11 @@ def walk_tree(
                 path=path,
                 relative=pathutil.relative_posix(path, root_path),
                 size=stat_result.st_size,
+            )
+
+        if empty:
+            yield EmptyFolder(
+                path=current, relative=pathutil.relative_posix(current, root_path)
             )
 
 

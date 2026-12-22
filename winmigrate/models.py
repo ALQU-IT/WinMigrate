@@ -218,6 +218,10 @@ class Item:
     restore: RestoreSpec | None = None
     digest: str | None = None            # filled by the package stage
     digest_algo: str | None = None
+    #: Files a read error cut short, relative to the item (a single-file item
+    #: gives its file name). Each is in the bundle at full length with the
+    #: unreadable part blank, and its digest is of that. Filled by the capture.
+    damaged_files: list[str] = field(default_factory=list)
     record: dict[str, Any] | None = None  # payload for Kind.RECORD items
     #: Whether ``record`` may appear in the plaintext sidecar manifest. Off by
     #: default: an installed-software inventory is not credential material, but
@@ -272,6 +276,8 @@ class Item:
         if self.digest:
             data["digest"] = self.digest
             data["digest_algo"] = self.digest_algo
+        if self.damaged_files:
+            data["damaged_files"] = list(self.damaged_files)
         if self.record is not None:
             data["record"] = self.record
             if self.record_public:
