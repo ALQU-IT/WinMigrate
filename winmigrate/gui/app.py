@@ -1298,7 +1298,8 @@ class WinMigrateWizard:
             (
                 "Copy files that programs are using (recommended)",
                 self.use_vss,
-                "Uses a shadow copy, which needs administrator rights. Windows will ask.",
+                "Uses a shadow copy, which needs administrator rights. Windows will ask. "
+                "It can cost you an old restore point.",
             ),
             (
                 "Include the software list",
