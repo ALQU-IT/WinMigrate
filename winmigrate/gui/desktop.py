@@ -35,11 +35,15 @@ log = logging.getLogger(__name__)
 #: icon was set.
 APP_ID = "ALQU-IT.WinMigrate"
 
-#: SetProcessDpiAwarenessContext, best first. Per-monitor v2 is what makes a
-#: window redraw sharply when it is dragged to a second screen with different
-#: scaling, rather than being stretched until it is let go.
-_PER_MONITOR_AWARE_V2 = -4
-_PER_MONITOR_AWARE = 2
+#: "System aware": sharp at the scaling of the main screen, and resized by
+#: Windows on a second screen that is set differently.
+#:
+#: Not per-monitor aware, which this used to claim. That is a promise to resize
+#: the window when it moves to such a screen, and Tk does not keep it: the
+#: window arrived at half or twice the size it should be. Slightly soft on the
+#: second screen is better than unreadably small on it.
+_CONTEXT_SYSTEM_AWARE = -2
+_PROCESS_SYSTEM_AWARE = 1
 
 #: Windows reports scaling against this: 96 dpi is 100%, 144 is 150%.
 BASE_DPI = 96
@@ -65,12 +69,11 @@ def make_dpi_aware() -> bool:
 
         user32 = ctypes.windll.user32
         if hasattr(user32, "SetProcessDpiAwarenessContext"):
-            for context in (_PER_MONITOR_AWARE_V2, _PER_MONITOR_AWARE):
-                if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(context)):
-                    return True
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(_CONTEXT_SYSTEM_AWARE)):
+                return True
         # Windows 8.1 and early 10. Returns non-zero on failure, including when
         # the process is already aware, which is not a failure worth reporting.
-        ctypes.windll.shcore.SetProcessDpiAwareness(_PER_MONITOR_AWARE)
+        ctypes.windll.shcore.SetProcessDpiAwareness(_PROCESS_SYSTEM_AWARE)
         return True
     except Exception as exc:  # noqa: BLE001 -- a blurry window still works
         log.info("could not become DPI aware: %s", exc)
@@ -141,6 +144,23 @@ def set_taskbar_identity(app_id: str = APP_ID) -> bool:
     except Exception as exc:  # noqa: BLE001
         log.info("could not set the taskbar identity: %s", exc)
         return False
+
+
+def fit_to_screen(root, width: int, height: int) -> tuple[int, int]:
+    """The size asked for, or what the screen has room for if that is less.
+
+    A scaled-up window can ask for more pixels than a laptop has: 1000 by 700
+    at 200% does not fit a 1920 by 1080 screen. The margins leave room for the
+    taskbar and the title bar, which the window's own size does not include.
+    """
+    try:
+        room_across = int(int(root.winfo_screenwidth()) * 0.96)
+        room_down = int(int(root.winfo_screenheight()) * 0.88)
+    except Exception:  # noqa: BLE001 -- an unknown screen gets the size asked for
+        return width, height
+    if room_across <= 0 or room_down <= 0:
+        return width, height
+    return min(width, room_across), min(height, room_down)
 
 
 def centre(root, width: int, height: int) -> str:

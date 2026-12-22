@@ -198,7 +198,7 @@ def font_family(probe=None) -> str:
     return FAMILY[-1]
 
 
-def apply(style, family: str, palette: Palette = LIGHT) -> None:
+def apply(style, family: str, palette: Palette = LIGHT, scale: float = 1.0) -> None:
     """Configure the ttk styles the window uses, in one palette or the other.
 
     ``style`` is a ``ttk.Style``. Named styles, and one default: ``TButton``.
@@ -219,6 +219,12 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     that tells somebody which button carries on. clam takes the colours it is
     handed, so both themes now look like the same program.
     """
+    def px(*lengths: int):
+        """Pixel lengths at this display's scaling. Fonts are in points and do
+        not need it; a row 30 pixels high cuts 200% text in half."""
+        scaled = tuple(round(length * scale) for length in lengths)
+        return scaled[0] if len(scaled) == 1 else scaled
+
     for name in ("clam", "default"):
         try:
             style.theme_use(name)
@@ -260,12 +266,12 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
         "RailOn.TLabel",
         background=glass.blend(surfaces.rail, palette.accent, 0.16),
         foreground=palette.accent, font=(family, BODY_SIZE, "bold"),
-        padding=(10, 7),
+        padding=px(10, 7),
     )
     style.configure("RailDone.TLabel", background=surfaces.rail, foreground=palette.ink_soft,
-                    font=(family, BODY_SIZE), padding=(10, 7))
+                    font=(family, BODY_SIZE), padding=px(10, 7))
     style.configure("RailOff.TLabel", background=surfaces.rail, foreground=palette.ink_faint,
-                    font=(family, BODY_SIZE), padding=(10, 7))
+                    font=(family, BODY_SIZE), padding=px(10, 7))
     style.configure("RailTitle.TLabel", background=surfaces.rail, foreground=palette.ink,
                     font=(family, BODY_SIZE + 3, "bold"))
     style.configure("RailNote.TLabel", background=surfaces.rail, foreground=palette.ink_faint,
@@ -275,7 +281,7 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     # real button underneath so it takes focus and answers Enter and Space.
     style.configure(
         "RailLink.TButton", background=surfaces.rail, foreground=palette.ink_soft,
-        font=(family, SMALL_SIZE, "underline"), padding=(6, 3), borderwidth=0,
+        font=(family, SMALL_SIZE, "underline"), padding=px(6, 3), borderwidth=0,
         relief="flat", focuscolor=palette.accent, bordercolor=surfaces.rail,
         lightcolor=surfaces.rail, darkcolor=surfaces.rail,
     )
@@ -296,7 +302,7 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     style.configure(
         "Wizard.TButton",
         font=(family, BODY_SIZE),
-        padding=(18, 9),
+        padding=px(18, 9),
         background=quiet,
         foreground=palette.ink,
         bordercolor=palette.rule,
@@ -309,7 +315,7 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     style.configure(
         "TButton",
         font=(family, BODY_SIZE),
-        padding=(14, 7),
+        padding=px(14, 7),
         background=glass.blend(surfaces.page, palette.ink, 0.06),
         foreground=palette.ink,
         borderwidth=0,
@@ -333,7 +339,7 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     style.configure(
         "Accent.TButton",
         font=(family, BODY_SIZE, "bold"),
-        padding=(22, 9),
+        padding=px(22, 9),
         background=palette.accent,
         foreground=palette.accent_ink,
         bordercolor=palette.accent,
@@ -365,12 +371,12 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
         empty = glass.blend(background, palette.ink, 0.07)
         style.configure(
             name, background=background, foreground=palette.ink,
-            font=(family, size), padding=(2, 6), focuscolor=palette.accent,
+            font=(family, size), padding=px(2, 6), focuscolor=palette.accent,
             borderwidth=0, relief="flat",
             indicatorbackground=empty,
             indicatorforeground=palette.accent_ink,
-            indicatorsize=12,
-            indicatormargin=(0, 0, 8, 0),
+            indicatorsize=px(12),
+            indicatormargin=px(0, 0, 8, 0),
             upperbordercolor=palette.rule,
             lowerbordercolor=palette.rule,
         )
@@ -409,7 +415,7 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
         fieldbackground=surfaces.page,
         foreground=palette.ink,
         font=(family, BODY_SIZE),
-        rowheight=30,
+        rowheight=px(30),
         borderwidth=0,
         relief="flat",
     )
@@ -423,7 +429,7 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
         font=(family, SMALL_SIZE, "bold"),
         relief="flat",
         borderwidth=0,
-        padding=(8, 7),
+        padding=px(8, 7),
     )
     style.map("Wizard.Treeview.Heading",
               background=[("active", glass.blend(rows, palette.accent, 0.10))])
@@ -440,7 +446,7 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
         "Wizard.Vertical.TScrollbar",
         background=glass.blend(surfaces.page, palette.ink, 0.18),
         troughcolor=surfaces.page, bordercolor=surfaces.page,
-        arrowcolor=palette.ink_soft, borderwidth=0, relief="flat", arrowsize=12,
+        arrowcolor=palette.ink_soft, borderwidth=0, relief="flat", arrowsize=px(12),
     )
     style.map("Wizard.Vertical.TScrollbar",
               background=[("active", glass.blend(surfaces.page, palette.ink, 0.30))])
@@ -454,13 +460,13 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     bar = dict(
         background=palette.accent, troughcolor=trough,
         bordercolor=trough, lightcolor=palette.accent,
-        darkcolor=palette.accent, borderwidth=0, thickness=6,
+        darkcolor=palette.accent, borderwidth=0, thickness=px(6),
     )
     field = dict(
         fieldbackground=glass.blend(surfaces.page, palette.ink, 0.04),
         foreground=palette.ink, bordercolor=palette.rule,
         lightcolor=palette.rule, darkcolor=palette.rule,
-        insertcolor=palette.ink, borderwidth=1, relief="flat", padding=(8, 7),
+        insertcolor=palette.ink, borderwidth=1, relief="flat", padding=px(8, 7),
         selectbackground=palette.accent, selectforeground=palette.accent_ink,
         # The four corner pixels of clam's field are drawn in the plain
         # background, which defaults to clam's light grey: four white dots on
@@ -479,8 +485,10 @@ def apply(style, family: str, palette: Palette = LIGHT) -> None:
     # page is the one thing louder than the accent.
     style.map(
         "Wizard.Treeview",
-        background=[("selected", palette.accent)],
-        foreground=[("selected", palette.accent_ink)],
+        # The row the keyboard is on. A tint rather than the full accent: the
+        # tick says what is chosen, and this only says where you are.
+        background=[("selected", glass.blend(surfaces.page, palette.accent, 0.14))],
+        foreground=[("selected", palette.ink)],
     )
 
 
@@ -616,11 +624,6 @@ def surfaces_for(palette: Palette) -> Surfaces:
 #: different radii in one window read as a mistake rather than as a choice.
 BUTTON_RADIUS = 8
 
-#: ttk stretches the middle of a nine-patched image and leaves the corners
-#: alone, so the artwork only has to be large enough to hold two corners and a
-#: seam. Anything bigger is pixels nobody sees.
-_BUTTON_ART = BUTTON_RADIUS * 2 + 4
-
 #: The generated images, kept alive for as long as the program runs. A Tk photo
 #: image is garbage collected like any other object, and a style element whose
 #: image has been collected draws nothing at all -- a button-shaped hole, which
@@ -628,7 +631,7 @@ _BUTTON_ART = BUTTON_RADIUS * 2 + 4
 _button_images: dict[str, object] = {}
 
 
-def round_buttons(style, tk, palette: Palette) -> bool:
+def round_buttons(style, tk, palette: Palette, scale: float = 1.0) -> bool:
     """Give the buttons real rounded corners. True when it took.
 
     A ttk button is drawn from border elements which are rectangles by
@@ -646,6 +649,10 @@ def round_buttons(style, tk, palette: Palette) -> bool:
     refuses the layout, leaves square buttons behind rather than no buttons.
     """
     surfaces = surfaces_for(palette)
+    radius = round(BUTTON_RADIUS * scale)
+    # ttk stretches the middle and leaves the corners alone, so the artwork
+    # only has to hold two corners and a seam.
+    art = radius * 2 + 4
     quiet = glass.blend(surfaces.band, palette.ink, 0.05)
     faces = {
         "accent": (palette.accent, surfaces.band),
@@ -672,10 +679,10 @@ def round_buttons(style, tk, palette: Palette) -> bool:
     })
     try:
         for name, (fill, behind) in faces.items():
-            image = tk.PhotoImage(width=_BUTTON_ART, height=_BUTTON_ART)
+            image = tk.PhotoImage(width=art, height=art)
             image.put(
                 glass.photo_data(
-                    glass.rounded_pixels(_BUTTON_ART, _BUTTON_ART, BUTTON_RADIUS, fill, behind)
+                    glass.rounded_pixels(art, art, radius, fill, behind)
                 )
             )
             _button_images[name] = image
@@ -692,11 +699,11 @@ def round_buttons(style, tk, palette: Palette) -> bool:
                 ("disabled", _button_images[f"{prefix}Off"]),
                 ("pressed", _button_images[f"{prefix}Pressed"]),
                 ("active", _button_images[f"{prefix}Active"]),
-                # The nine-patch: the outer BUTTON_RADIUS pixels on each side
+                # The nine-patch: the outer radius pixels on each side
                 # are the corners and are not stretched. Without this the
                 # corners are scaled with the rest and the curve turns into a
                 # smear as the button gets wider.
-                border=BUTTON_RADIUS, sticky="nsew", padding=0,
+                border=radius, sticky="nsew", padding=0,
             )
             style.layout(style_name, [
                 (element, {"sticky": "nsew", "children": [

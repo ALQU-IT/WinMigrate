@@ -1910,8 +1910,10 @@ def test_a_page_is_never_skipped_because_its_check_had_not_finished(
     wizard._show(Step.SCANNING)
     assert pump(wizard) == "scanned"
 
+    # The scan asked already, so the page does not have to stop to do it.
+    assert wizard.credential_entries == []
     # Nothing cached: the page has to ask before it may be skipped.
-    assert wizard.credential_entries is None
+    wizard.credential_entries = None
     asked: list[str] = []
     monkeypatch.setattr(
         credentials_mod, "list_credentials",
@@ -2515,24 +2517,6 @@ def test_nothing_is_restarted_when_everything_was_already_here(
     assert "0 of 1 program(s) installed, 1 already here" in (
         wizard.restore_done_text.cget("text")
     )
-
-
-def test_a_missing_console_build_is_said_rather_than_installing_nothing_quietly(
-    monkeypatch, bundle: Path, tmp_path: Path
-):
-    from winmigrate import reinstall as reinstall_mod
-    from winmigrate.gui import elevate
-
-    monkeypatch.setattr(elevate, "is_windows", lambda: True)
-    monkeypatch.setattr(elevate, "is_elevated", lambda: False)
-    monkeypatch.setattr(reinstall_mod, "helper_command", lambda *a, **k: None)
-    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
-    _with_software(wizard, tmp_path, ["Mozilla.Firefox"])
-
-    wizard._show(Step.INSTALLING)
-    assert pump(wizard, until=("installed", "install-failed")) == "installed"
-
-    assert "winmigrate-cli.exe is missing" in wizard.restore_done_text.cget("text")
 
 
 def test_a_standard_account_is_not_restarted_as_the_administrator(monkeypatch):
@@ -3210,3 +3194,96 @@ def test_windhawk_mods_go_back_in_the_background_once_it_is_installed(
     # Already done: not again.
     wizard._restore_windhawk_after_install()
     assert not wizard.windhawk_running and handed == [archive]
+
+
+# --- the restore side, read from end to end ----------------------------------
+@pytest.mark.parametrize("accepted", [True, False])
+def test_a_damaged_backup_offers_what_can_still_be_read(
+    monkeypatch, bundle: Path, tmp_path: Path, accepted: bool
+):
+    """It said the password was probably wrong, and that was the end of it --
+    with the only copy of somebody's files in hand."""
+    asked: list[str] = []
+    wizard, _ = open_window(monkeypatch, {})
+    import tkinter.messagebox as messagebox
+
+    monkeypatch.setattr(
+        messagebox, "askyesno", lambda _title, text, **k: asked.append(text) or accepted
+    )
+    wizard.mode_var.set(Mode.RESTORE.value)
+    from winmigrate import restore as restore_mod
+    from winmigrate.errors import IntegrityError
+
+    real = restore_mod.read_manifest
+
+    def read(path, phrase, salvage=False):
+        if not salvage:
+            raise IntegrityError("part of it is damaged")
+        return real(path, phrase, salvage=True)
+
+    monkeypatch.setattr(restore_mod, "read_manifest", read)
+    wizard.bundle_var.set(str(bundle))
+    wizard.bundle_passphrase.insert(0, "pw")
+    wizard._show(Step.OPENING)
+
+    assert pump(wizard, until=("open-damaged",)) == "open-damaged"
+    assert len(asked) == 1 and "damaged" in asked[0]
+    if not accepted:
+        assert wizard.step is Step.SOURCE
+        return
+    assert pump(wizard, until=("opened", "open-failed")) == "opened"
+    assert wizard._salvaging(bundle)
+    wizard.destination_var.set(str(tmp_path / "new"))
+    wizard._show(Step.RESTORING)
+    assert pump(wizard) == "restored"
+    assert wizard.restore_report.salvaged
+
+
+def test_the_last_page_says_where_things_went_and_what_did_not(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    from winmigrate.models import Note, Severity
+
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    report = wizard.restore_report
+    report.relocated = {"Desktop": r"C:\Users\me\OneDrive\Desktop"}
+    report.replaced, report.replaced_dir = 2, tmp_path / "WinMigrate-Replaced"
+    report.failures = [(f"C:\\x\\{n}.txt", "in use") for n in range(9)]
+    report.notes = [Note(Severity.WARNING, f"warning {n}", "why") for n in range(40)]
+
+    wizard._render_restore_done()
+
+    text = wizard.restore_done_text.cget("text")
+    assert r"Desktop went to: C:\Users\me\OneDrive\Desktop" in text
+    assert "the old ones are in" in text
+    assert "0.txt: in use" in text and "and 6 more" in text
+    # Forty of them pushed the buttons and the follow-up list off the window.
+    assert text.count("⚠ warning") == wizard.MAX_WARNINGS_SHOWN
+    assert "36 more warning(s)" in text
+
+
+def test_the_jobs_after_an_install_do_not_run_on_the_windows_own_thread(
+    monkeypatch, bundle: Path, tmp_path: Path
+):
+    """Restarting Explorer waits for the desktop to come back. Done by the
+    thread that draws the window, the window stopped answering meanwhile."""
+    import threading
+
+    from winmigrate import afterinstall
+    from winmigrate.util import process
+
+    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
+    _with_software(wizard, tmp_path, ["Mozilla.Firefox"])
+    threads: list[threading.Thread] = []
+    monkeypatch.setattr(
+        afterinstall, "settle",
+        lambda *a, **k: threads.append(threading.current_thread()) or [],
+    )
+    monkeypatch.setattr(
+        process, "stream",
+        lambda command, on_line, timeout=0, cancelled=None: process.CommandResult(command, 0, ""),
+    )
+
+    wizard._show(Step.INSTALLING)
+    assert pump(wizard, until=("installed", "install-failed")) == "installed"
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()

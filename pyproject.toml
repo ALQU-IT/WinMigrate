@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "winmigrate"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Owner-run Windows user-profile migration and backup utility"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,6 +39,9 @@ winmigrate-gui = "winmigrate.gui:run"
 
 [project.urls]
 Homepage = "https://github.com/ALQU-IT/WinMigrate"
+
+[tool.setuptools.dynamic]
+version = { attr = "winmigrate.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["winmigrate*"]

@@ -97,10 +97,17 @@ def run(
     )
 
 
-#: Tried in order. Console tools on Windows are not reliably UTF-8: output can
-#: arrive UTF-16 (PowerShell redirection) or in the legacy ANSI code page, and a
-#: mis-decode turns a parseable table into replacement characters.
-DECODINGS = ("utf-8-sig", "utf-16", "cp1252")
+#: Tried in order, once UTF-16 has been ruled out. Console tools on Windows are
+#: not reliably UTF-8: most write the console's own code page ("oem", which is
+#: 850 on a German or French machine), a few the ANSI one.
+#:
+#: UTF-16 is deliberately not in this list. Almost any text of an even length
+#: is *valid* UTF-16, so trying it before the legacy code pages turned "Müller"
+#: into three Chinese characters. It announces itself, with a byte order mark
+#: or with null bytes, and is only used when it does.
+DECODINGS = (
+    ("utf-8-sig", "oem", "cp1252") if sys.platform == "win32" else ("utf-8-sig", "cp1252")
+)
 
 
 def decode(data: bytes | str | None) -> str:
@@ -111,8 +118,9 @@ def decode(data: bytes | str | None) -> str:
         return data
     if not data:
         return ""
-    if b"\x00" in data[:64]:
-        # Interleaved null bytes mean UTF-16; utf-8 would yield mojibake.
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in data[:64]:
+        # A byte order mark or interleaved null bytes mean UTF-16; utf-8 would
+        # yield mojibake.
         for encoding in ("utf-16", "utf-16-le", "utf-16-be"):
             try:
                 return data.decode(encoding)
@@ -126,6 +134,36 @@ def decode(data: bytes | str | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def use_system_dll_path() -> None:
+    """Stop programs started from here inheriting this one's private DLL folder.
+
+    PyInstaller's launcher points the DLL search path at the folder it unpacked
+    itself into, and Windows hands that setting on to every child process. An
+    installer, a browser or Explorer started from here would look for its DLLs
+    among this program's copies first, and could load the wrong version of one.
+
+    So the setting is cleared once, at start, before anything is launched. The
+    folder is added back for this process alone: ``add_dll_directory`` is not
+    inherited. Does nothing outside a frozen Windows build.
+    """
+    folder = getattr(sys, "_MEIPASS", None)
+    if sys.platform != "win32" or not folder:
+        return
+    try:  # pragma: no cover -- only in the built executable
+        import ctypes  # noqa: PLC0415
+        import os  # noqa: PLC0415
+
+        os.add_dll_directory(folder)
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    except Exception:  # noqa: BLE001 -- it worked this way for a long time
+        log.debug("could not reset the DLL search path", exc_info=True)
+
+
+#: Asks PowerShell to write UTF-8. Left to itself it writes the console's code
+#: page, and a character that page does not have arrives as a question mark.
+UTF8_OUTPUT = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }; "
+
+
 def powershell(script: str, timeout: int = DEFAULT_TIMEOUT) -> CommandResult:
     """Run a PowerShell snippet with profiles and prompts disabled."""
     return run(
@@ -136,7 +174,7 @@ def powershell(script: str, timeout: int = DEFAULT_TIMEOUT) -> CommandResult:
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            script,
+            UTF8_OUTPUT + script,
         ],
         timeout=timeout,
     )

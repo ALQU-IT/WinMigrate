@@ -276,7 +276,7 @@ def console_command() -> str:
 def helper_command(
     import_file: Path, results_file: Path, log_file: Path | None = None,
     only: Path | None = None,
-) -> tuple[str, list[str]] | None:
+) -> tuple[str, list[str]]:
     """What the window elevates to install the programs: this tool, not winget.
 
     Elevating winget itself means one Windows prompt per package, or one
@@ -285,18 +285,17 @@ def helper_command(
     prompt and keeps every package's answer separate. It writes them to
     ``results_file`` as it goes, and the window reads them from there.
 
-    The console build rather than the window's own executable because it has a
-    console: the elevated helper shows, in its own window, which program it is
-    installing -- nothing this tool does happens out of sight.
+    The console build when it is there, because it has a console: the elevated
+    helper shows, in its own window, which program it is installing -- nothing
+    this tool does happens out of sight. When only WinMigrate.exe was
+    downloaded, WinMigrate.exe is the helper: started with these arguments it
+    opens a console of its own (see ``gui_entry.run_as_helper``).
 
     A copy on a network share is copied next to the install files first. The
     elevated session is a different logon -- often a different account, the
     one whose password was just typed -- and a share that needed this user's
     credentials is not open to it. The install files are on a local disk, in
     this user's profile, which an administrator can always read.
-
-    None when there is no console build to run, which only a partial copy of
-    the package can cause.
     """
     import shutil  # noqa: PLC0415
     import sys  # noqa: PLC0415
@@ -314,13 +313,13 @@ def helper_command(
         return sys.executable, ["-m", "winmigrate", *arguments]
     console_build = Path(sys.executable).with_name(CONSOLE_BUILD)
     if not console_build.is_file():
-        return None
+        console_build = Path(sys.executable)
     try:
         resolved = str(console_build.resolve())
     except (OSError, RuntimeError):
         resolved = str(console_build)
     if resolved.startswith("\\\\"):
-        local = import_file.parent / CONSOLE_BUILD
+        local = import_file.parent / console_build.name
         try:
             shutil.copy2(console_build, local)
             log.info("copied %s to %s so the elevated helper can reach it",

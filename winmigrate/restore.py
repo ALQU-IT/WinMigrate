@@ -289,6 +289,7 @@ def restore(
         _check_digests(run)
         _summarise(report)
         _collect_followups(report)
+        run.check_cancelled()  # the last moment: settings are put back in one go
         if not options.dry_run:
             relocate.translate_profile_paths(report.manifest, destination)
             _write_reinstall_artifacts(report, destination)

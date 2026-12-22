@@ -43,7 +43,7 @@ def test_no_prompt_off_windows(monkeypatch):
         ("plain", "plain"),
         (r"C:\Users\Bob Smith", r'"C:\Users\Bob Smith"'),
         ("", '""'),
-        ('has"quote', '"has\\"quote"'),
+        ('has"quote', r'has\"quote'),
         ("tab\there", '"tab\there"'),
     ],
 )

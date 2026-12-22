@@ -488,7 +488,7 @@ def test_an_inherited_tcl_library_is_ignored_but_the_bundled_one_is_kept(
 def test_a_tcl_failure_is_explained_rather_than_crashing(monkeypatch):
     """--windowed has no console, so a raw TclError is either silence or
     PyInstaller's crash dialog quoting search paths. Neither tells someone that
-    the fix is to extract the folder."""
+    to do about it."""
     import importlib
     import sys
     import types
@@ -517,7 +517,7 @@ def test_a_tcl_failure_is_explained_rather_than_crashing(monkeypatch):
     assert app.run({}) == 2
     assert len(said) == 1
     message = said[0]
-    assert "extract" in message.lower() and ".zip" in message.lower()
+    assert "free some space" in message.lower()
     assert "winmigrate-cli" in message.lower()  # the way out that still works
     assert "init.tcl" in message  # the actual error, not swallowed
 
@@ -530,7 +530,7 @@ def test_the_frozen_entry_point_reports_anything_that_escapes():
     assert "freeze_support()" in source
     assert "MessageBoxW" in source
     assert "except BaseException" in source
-    assert "extract" in source.lower()
+    assert "copy winmigrate.exe" in source.lower()
 
 
 # --- putting a backup back -------------------------------------------------

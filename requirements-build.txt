@@ -1,0 +1,20 @@
+# Everything that ends up inside, or builds, the Windows executables, at the
+# versions they were last built and tested with. Without this a new release of
+# any of them changed the download without a change in this repository.
+#
+# To update: change a version here and let the build's own checks decide.
+altgraph==0.17.5
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.2.0
+cffi==2.1.1
+cryptography==51.0.1
+markdown-it-py==4.4.0
+mdurl==0.1.2
+packaging==26.4
+pefile==2024.8.26
+pycparser==3.12
+Pygments==2.21.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pywin32-ctypes==0.2.3
+rich==15.0.0

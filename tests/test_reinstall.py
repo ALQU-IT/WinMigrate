@@ -393,7 +393,9 @@ def test_the_command_line_install_puts_the_login_programs_back_afterwards(
     order: list[str] = []
     monkeypatch.setattr(
         reinstall, "install_packages",
-        lambda wanted, **k: order.append("install") or [],
+        lambda wanted, **k: order.append("install") or [
+            reinstall.PackageResult(package.identifier, "installed") for package in wanted
+        ],
     )
     monkeypatch.setattr(
         apply_mod, "apply_startup",
@@ -431,7 +433,9 @@ def test_the_startup_switches_wait_and_are_put_back_after_the_install(
     )
     order: list = []
     monkeypatch.setattr(
-        reinstall, "install_packages", lambda wanted, **k: order.append("install") or [],
+        reinstall, "install_packages", lambda wanted, **k: order.append("install") or [
+            reinstall.PackageResult(package.identifier, "installed") for package in wanted
+        ],
     )
     monkeypatch.setattr(
         apply_mod, "apply_startup_choices",
@@ -610,7 +614,10 @@ def test_the_helper_is_the_console_build_when_frozen(tmp_path: Path, monkeypatch
     folder.mkdir()
     import_file = folder / reinstall.WINGET_IMPORT_FILE
 
-    assert reinstall.helper_command(import_file, folder / "r.jsonl") is None
+    # Only the window was downloaded: it does the job itself.
+    executable, arguments = reinstall.helper_command(import_file, folder / "r.jsonl")
+    assert Path(executable).name == "WinMigrate.exe"
+    assert arguments[0] == "reinstall" and "--results" in arguments
 
     (program / reinstall.CONSOLE_BUILD).write_bytes(b"MZ")
     executable, arguments = reinstall.helper_command(import_file, folder / "r.jsonl")
@@ -673,7 +680,7 @@ def test_the_window_helper_reports_each_package_and_leaves_login_programs_alone(
     )
 
     assert main(["reinstall", str(directory), "--apps", "--yes",
-                 "--results", str(results)]) == 0
+                 "--results", str(results)]) == 3, "one program is still missing"
 
     written = reinstall.read_results(results)
     assert [(r.identifier, r.outcome) for r in written] == [
