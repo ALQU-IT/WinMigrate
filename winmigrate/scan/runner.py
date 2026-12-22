@@ -48,6 +48,7 @@ from ..platform_win import (
 )
 from .. import compression
 from ..util import paths as pathutil
+from ..util import staging
 from . import syncroots as syncroots_mod
 from .userfiles import TreeMeasurement, measure_tree
 
@@ -71,6 +72,7 @@ def run_scan(
     env = env or _environment_for(config)
     started = time.monotonic()
 
+    staging.sweep()
     # Before the first directory is listed, so every walk sees the same thing.
     expose_cloud_placeholders(env)
     source = detect_source_machine(profile_path=str(env.profile_root))

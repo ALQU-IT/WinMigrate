@@ -43,7 +43,7 @@ from .platform_win import Environment, expose_cloud_placeholders
 from .scan import CaptureFile, EmptyFolder, walk_tree
 from .util import hashing
 from .util import paths as pathutil
-from .util import humanize
+from .util import humanize, staging
 
 log = logging.getLogger(__name__)
 
@@ -167,33 +167,6 @@ def capture(
     :class:`~winmigrate.errors.CaptureCancelled`, once everything it had
     started is cleaned up.
     """
-    staged: Path | None = None
-    try:
-        # files-only promises no credential material travels, and a Wi-Fi export
-        # carries the network passwords in the clear.
-        if config.include_wifi and not config.files_only:
-            staged = _add_wifi_profiles(scan, env)
-        return _capture(scan, options, config, env, progress, cancel)
-    finally:
-        if staged is not None:
-            # The network passwords, readable by anything. They are in the
-            # bundle now or they are not going to be.
-            shutil.rmtree(staged, ignore_errors=True)
-
-
-def _stop_if_asked(cancel: threading.Event | None) -> None:
-    if cancel is not None and cancel.is_set():
-        raise CaptureCancelled("the backup was stopped")
-
-
-def _capture(
-    scan: ScanResult,
-    options: CaptureOptions,
-    config: ScanConfig,
-    env: Environment,
-    progress: ProgressCallback | None,
-    cancel: threading.Event | None,
-) -> CaptureReport:
     started = time.monotonic()
     # The capture may run in a different process from the scan it was planned
     # by, and has to see sync folders the way the scan did.
@@ -301,7 +274,26 @@ def _capture(
         with keepawake.KeepAwake("capture"), bundle_mod.BundleWriter(
             output, options.passphrase, header, cancel
         ) as writer:
+            # files-only promises no credential material travels, and a Wi-Fi
+            # export carries the network passwords in the clear. Exported only
+            # now, taken first and deleted at once: on the disk for seconds,
+            # not for the hours the rest may take.
+            wifi: list[Item] = []
+            if config.include_wifi and not config.files_only:
+                staged = _add_wifi_profiles(scan, env)
+                try:
+                    wifi = [item for item in scan.items if item.id.startswith("wifi:xml:")]
+                    for item in wifi:
+                        _capture_item(
+                            item, writer, scan, config, env, None, report, progress,
+                            own_files, cancel=cancel,
+                        )
+                finally:
+                    if staged is not None:
+                        staging.remove(staged)
             for item in scan.items:
+                if any(item is taken for taken in wifi):
+                    continue
                 if item.action is not Action.CAPTURE or item.kind not in {Kind.TREE, Kind.FILE}:
                     continue
                 _capture_item(
@@ -339,6 +331,11 @@ def _capture(
     )
     log.info("bundle written: %s (%s)", output, humanize.bytes_(report.bundle_bytes))
     return report
+
+
+def _stop_if_asked(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise CaptureCancelled("the backup was stopped")
 
 
 def _write_sidecar(path: Path, text: str, report: CaptureReport) -> None:
@@ -601,7 +598,7 @@ def _capture_item(
                 size = 0
         finally:
             if staged is not None:
-                shutil.rmtree(staged.parent, ignore_errors=True)
+                staging.remove(staged.parent)
         if digest is None:
             if outcome == "vanished":
                 report.vanished.append(str(root))
@@ -696,8 +693,6 @@ def _key_of(line: str) -> str:
 
 def _stage_without_keys(real: Path, shadow, keys: list[str]) -> tuple[Path | None, str]:
     """A temporary copy of ``real`` without ``keys``. ``(path, "")`` or ``(None, why)``."""
-    import tempfile  # noqa: PLC0415
-
     data = None
     problem = "vanished"
     for source in ([shadow.map(real)] if shadow is not None else []) + [real]:
@@ -708,7 +703,7 @@ def _stage_without_keys(real: Path, shadow, keys: list[str]) -> tuple[Path | Non
             problem = exc.strerror or str(exc)
     if data is None:
         return None, problem
-    folder = Path(tempfile.mkdtemp(prefix="winmigrate-scrub-"))
+    folder = staging.folder("winmigrate-scrub-")
     staged = folder / real.name
     staged.write_bytes(without_keys(data, keys))
     return staged, ""
@@ -754,7 +749,7 @@ def _add_wifi_profiles(scan: ScanResult, env) -> Path | None:  # pragma: no cove
             scan.add_note(Severity.WARNING, f"Wi-Fi export failed: {error}")
         stage_wifi_items(scan, files)
     except BaseException:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        staging.remove(out_dir)
         raise
     return out_dir
 

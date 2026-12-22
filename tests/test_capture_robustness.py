@@ -19,6 +19,7 @@ from winmigrate.config import ScanConfig
 from winmigrate.errors import BundleWriteError
 from winmigrate.platform_win import Environment
 from winmigrate.scan import run_scan
+from winmigrate.util import staging
 from winmigrate.util.hashing import tree_digest
 from winmigrate.verify import verify
 
@@ -196,21 +197,62 @@ def test_stopping_does_not_wait_for_the_end_of_a_large_file(tmp_path):
         reader.read(1024)
 
 
-def test_the_wifi_passwords_do_not_stay_on_the_disk(home, tmp_path, monkeypatch):
-    staged = tmp_path / "wifi"
-    staged.mkdir()
-    (staged / "home.xml").write_text("<keyMaterial>secret</keyMaterial>", encoding="utf-8")
-    monkeypatch.setattr(capture_mod, "_add_wifi_profiles", lambda scan, env: staged)
+@pytest.mark.parametrize("stops", [False, True])
+def test_the_wifi_passwords_are_gone_before_the_rest_is_copied(
+    home, tmp_path, monkeypatch, stops
+):
+    staged = staging.folder("winmigrate-wifi-")
+
+    def export(scan, env):
+        (staged / "home.xml").write_text("<keyMaterial>x</keyMaterial>", encoding="utf-8")
+        capture_mod.stage_wifi_items(scan, [staged / "home.xml"])
+        return staged
+
+    seen = []
+    cancel = threading.Event()
+
+    def progress(title, _size):
+        if "Wi-Fi" in title:
+            if stops:
+                cancel.set()
+        else:
+            seen.append(staged.exists())
+
+    monkeypatch.setattr(capture_mod, "_add_wifi_profiles", export)
     config = ScanConfig(profile_root=home, include_software=False, include_wifi=True)
     env = Environment.fixture(home)
-    output = tmp_path / "b.dat"
-    output.write_bytes(b"taken")
-    with pytest.raises(CaptureError):
-        capture_mod.capture(
-            run_scan(config, env),
-            CaptureOptions(output=output, passphrase=PASSPHRASE, use_vss=False), config, env,
-        )
+    options = CaptureOptions(output=tmp_path / "b.dat", passphrase=PASSPHRASE, use_vss=False)
+    if stops:
+        with pytest.raises(CaptureCancelled):
+            capture_mod.capture(run_scan(config, env), options, config, env, progress, cancel)
+    else:
+        report = capture_mod.capture(run_scan(config, env), options, config, env, progress)
+        assert seen and not any(seen)
+        assert not report.failures and verify(report.bundle_path, PASSPHRASE).ok
     assert not staged.exists()
+
+
+def test_what_a_crash_left_in_the_temp_folder_goes_at_the_next_start(monkeypatch, tmp_path):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr(staging.pathutil, "is_windows", lambda: True)
+    old, crashed, recent, other = (
+        tmp_path / name for name in (
+            "winmigrate-wifi-abcdefgh", "winmigrate-wifi-crashed1",
+            "winmigrate-wifi-justmade", "winmigrate-wifi-notes-of-mine",
+        )
+    )
+    for path in (old, crashed, recent, other):
+        path.mkdir()
+        (path / "home.xml").write_text("x", encoding="utf-8")
+    (crashed / staging.IN_USE).write_text("", encoding="utf-8")
+    os.utime(old, (1, 1))
+    os.utime(other, (1, 1))
+    running = staging.folder("winmigrate-wifi-")
+    assert staging.sweep() == 2
+    assert not old.exists() and not crashed.exists()
+    assert recent.exists() and other.exists() and running.exists()
+    staging.remove(running)
+    assert not running.exists()
 
 
 # --- names and folders -----------------------------------------------------

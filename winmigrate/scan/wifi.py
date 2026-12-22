@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 import re
-import tempfile
 from pathlib import Path
 
 from ..models import (
@@ -32,7 +31,7 @@ from ..models import (
 )
 from ..models import Note
 from ..platform_win import Environment
-from ..util import process
+from ..util import process, staging
 
 log = logging.getLogger(__name__)
 
@@ -150,4 +149,4 @@ def export_profiles(out_dir: Path, runner=process.run) -> tuple[list[Path], str 
 
 
 def temp_export_dir() -> Path:  # pragma: no cover - trivial
-    return Path(tempfile.mkdtemp(prefix="winmigrate-wifi-"))
+    return staging.folder("winmigrate-wifi-")

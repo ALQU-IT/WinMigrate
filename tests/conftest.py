@@ -81,3 +81,10 @@ def _no_real_token(monkeypatch):
     from winmigrate.gui import elevate
 
     monkeypatch.setattr(elevate, "_elevation_type", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _own_temp_folder(tmp_path_factory, monkeypatch):
+    """Scans clear out what a crashed run left in the temp folder. Under test
+    that must never be the real one, on a build agent or on somebody's PC."""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path_factory.mktemp("temp")))
