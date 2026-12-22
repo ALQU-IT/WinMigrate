@@ -227,13 +227,20 @@ def walk_tree(
         # desktop.ini for instance. Anything else that is skipped has its own
         # reason, and an empty folder in its place would be misleading.
         empty = current != root_path
+
+        # Worked out once per folder: the same for everything in it.
+        base_prefix = pathutil.relative_posix(current / "x", base)[:-1]
+        root_prefix = pathutil.relative_posix(current / "x", root_path)[:-1]
+
+        def siblings(entries=entries) -> set[str]:
+            return {entry.name.lower() for entry in entries}
         for entry in entries:
             # Built from the canonical parent, never from ``entry.path``: the
             # directory was opened through pathutil.extended(), so entry.path
             # carries the \\?\ prefix on Windows and would poison every
             # relative path, exclusion match and recorded source path.
             path = current / entry.name
-            relative = pathutil.relative_posix(path, base)
+            relative = base_prefix + entry.name
             if measurement is not None and pathutil.needs_long_path_support(path):
                 measurement.long_path_count += 1
 
@@ -253,7 +260,9 @@ def walk_tree(
 
             attributes = getattr(stat_result, "st_file_attributes", 0)
 
-            if config.skip_synced:
+            # A file is in a sync folder when the folder it is in is, so only
+            # folders need asking.
+            if is_dir and config.skip_synced:
                 containing = syncroots_mod.find_root_for(str(path), sync_roots)
                 if containing is not None:
                     empty = False
@@ -269,7 +278,9 @@ def walk_tree(
                     )
                     continue
 
-            if config.is_excluded(relative, entry.name):
+            if config.is_excluded(
+                relative, entry.name, is_dir=is_dir, siblings=siblings, path=path
+            ):
                 regenerable = is_dir and config.is_regenerable(entry.name)
                 reason = SkipReason.REGENERABLE if regenerable else SkipReason.EXCLUDED
                 empty = empty and not is_dir
@@ -325,7 +336,7 @@ def walk_tree(
 
             yield CaptureFile(
                 path=path,
-                relative=pathutil.relative_posix(path, root_path),
+                relative=root_prefix + entry.name,
                 size=stat_result.st_size,
             )
 

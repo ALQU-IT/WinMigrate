@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..models import Action, Item, Kind, ScanResult, SkipReason
+from ..models import Action, Item, Kind, ScanResult, Severity, SkipReason
 
 #: Kinds the user is offered a choice about. RECORD and REPORT items carry the
 #: report itself -- printers, the software inventory, the sync-root
@@ -45,6 +45,13 @@ class Row:
     selected: bool
     #: Why it cannot be chosen, when it cannot.
     reason: str = ""
+    #: A warning the scan attached to it, worth reading before choosing.
+    note: str = ""
+
+
+#: Left out, and the person can still say otherwise: only offered, or unticked
+#: by them the last time this page was up.
+CHOOSABLE_SKIPS = (SkipReason.OPTIONAL, SkipReason.DESELECTED)
 
 
 def rows_for(scan: ScanResult) -> list[Row]:
@@ -55,7 +62,7 @@ def rows_for(scan: ScanResult) -> list[Row]:
             continue
         capturable = item.action is Action.CAPTURE
         # Found and offered: choosable, but unticked until somebody ticks it.
-        offered = item.action is Action.SKIP and item.skip_reason is SkipReason.OPTIONAL
+        offered = item.action is Action.SKIP and item.skip_reason in CHOOSABLE_SKIPS
         rows.append(
             Row(
                 item_id=item.id,
@@ -67,6 +74,9 @@ def rows_for(scan: ScanResult) -> list[Row]:
                 selectable=capturable or offered,
                 selected=capturable,
                 reason="" if capturable else _reason(item),
+                note=next(
+                    (note.message for note in item.notes if note.severity is Severity.WARNING), ""
+                ),
             )
         )
     return rows
@@ -95,6 +105,8 @@ def apply(scan: ScanResult, selected_ids: set[str]) -> ScanResult:
 
     The other way round for what the scan only offered (skip reason
     ``optional``): ticked, it is captured; left unticked, it stays as it was.
+    And for what was unticked here before: somebody who goes back and ticks it
+    again wants it.
 
     Items the scan already decided against are left exactly as they are: their
     existing skip reason is the true one and overwriting it with "deselected"
@@ -103,8 +115,7 @@ def apply(scan: ScanResult, selected_ids: set[str]) -> ScanResult:
     for item in scan.items:
         if item.kind not in SELECTABLE_KINDS:
             continue
-        if item.action is Action.SKIP and item.skip_reason is SkipReason.OPTIONAL:
-            # Offered unticked; ticking it is what takes it.
+        if item.action is Action.SKIP and item.skip_reason in CHOOSABLE_SKIPS:
             if item.id in selected_ids:
                 item.action = Action.CAPTURE
                 item.skip_reason = None

@@ -123,5 +123,5 @@ def test_both_long_jobs_hold_it():
 
     from winmigrate import capture, restore
 
-    assert "KeepAwake" in inspect.getsource(capture.capture)
+    assert "KeepAwake" in inspect.getsource(capture._capture)
     assert "KeepAwake" in inspect.getsource(restore.restore)

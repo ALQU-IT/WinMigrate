@@ -158,7 +158,7 @@ def test_a_sidecar_that_cannot_be_written_does_not_fail_the_backup(home, tmp_pat
     output = tmp_path / "b.dat"
     output.write_bytes(b"old")
     stale = tmp_path / "b.manifest.json"
-    stale.write_text("{}")
+    stale.write_text("{}", encoding="utf-8")
     replace = os.replace
 
     def refuse(source, target):
@@ -199,7 +199,7 @@ def test_stopping_does_not_wait_for_the_end_of_a_large_file(tmp_path):
 def test_the_wifi_passwords_do_not_stay_on_the_disk(home, tmp_path, monkeypatch):
     staged = tmp_path / "wifi"
     staged.mkdir()
-    (staged / "home.xml").write_text("<keyMaterial>secret</keyMaterial>")
+    (staged / "home.xml").write_text("<keyMaterial>secret</keyMaterial>", encoding="utf-8")
     monkeypatch.setattr(capture_mod, "_add_wifi_profiles", lambda scan, env: staged)
     config = ScanConfig(profile_root=home, include_software=False, include_wifi=True)
     env = Environment.fixture(home)

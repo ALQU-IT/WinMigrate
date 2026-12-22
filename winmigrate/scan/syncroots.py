@@ -72,15 +72,54 @@ def _detect_onedrive(env: Environment) -> list[SyncRoot]:
                 account_hint=_onedrive_account_hint(account, values),
             )
         )
-    for name in ONEDRIVE_ENV_VARS:
-        value = env.env_var(name)
-        if value:
-            path = env.resolve_path(value)
+    claimed = {pathutil.normalize_key(root.root) for root in roots}
+    for path in _onedrive_folders(env):
+        if pathutil.normalize_key(path) not in claimed and not _is_left_behind(path, env):
             roots.append(SyncRoot(provider="onedrive", root=str(path), label=path.name))
+    return roots
+
+
+def _onedrive_folders(env: Environment) -> list[Path]:
+    """Where OneDrive's folder would be, going by its name and its variables."""
+    folders = [env.resolve_path(value) for value in map(env.env_var, ONEDRIVE_ENV_VARS) if value]
     default = env.profile_root / "OneDrive"
     if default.is_dir():
-        roots.append(SyncRoot(provider="onedrive", root=str(default), label="OneDrive"))
-    return roots
+        folders.append(default)
+    return folders
+
+
+def left_behind_onedrive(env: Environment) -> list[Path]:
+    """OneDrive folders with files in them that no signed-in OneDrive looks after.
+
+    Signing in on the new machine brings nothing of these back, so they are
+    backed up like any other folder. The variables and the folder both outlive
+    the account: signing out removes neither.
+    """
+    claimed = {
+        pathutil.normalize_key(root.root) for root in _detect_onedrive(env)
+    }
+    found: dict[str, Path] = {}
+    for path in _onedrive_folders(env):
+        key = pathutil.normalize_key(path)
+        if key not in claimed and path.is_dir():
+            found.setdefault(key, path)
+    return list(found.values())
+
+
+def _is_left_behind(path: Path, env: Environment) -> bool:
+    """A folder with files that OneDrive neither claims nor marks as its own.
+
+    An empty one is not: there is nothing in it to lose.
+    """
+    from .unsynced import never_uploaded, reports_sync_state  # noqa: PLC0415 -- a cycle
+
+    if not path.is_dir() or reports_sync_state(path, env):
+        return False
+    return any(
+        not never_uploaded(name)
+        for _folder, _folders, names in os.walk(pathutil.extended(path))
+        for name in names
+    )
 
 
 def _onedrive_account_hint(account: str, values: dict) -> str | None:

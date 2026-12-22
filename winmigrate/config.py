@@ -17,11 +17,14 @@ import dataclasses
 import fnmatch
 import json
 import os
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .errors import ConfigError
+from .util import paths as pathutil
 
 #: Junk, caches and OS artefacts. Excluded unconditionally; the report says how
 #: much they came to so the number is never a mystery.
@@ -126,6 +129,30 @@ EXCLUDE_REGENERABLE: tuple[str, ...] = (
     "Media Cache",
 )
 
+#: Names on the list above that people also give to folders of their own: a
+#: "Build" with photos of the house, a "Bin" with old letters. Leaving one out
+#: takes evidence, one of these files next to it saying what made it. Inside
+#: AppData, where nobody files their letters, the name is still enough.
+REGENERABLE_BESIDE: dict[str, tuple[str, ...]] = {
+    "bin": ("*.csproj", "*.vbproj", "*.fsproj", "*.vcxproj", "*.sln", "*.slnx"),
+    "obj": ("*.csproj", "*.vbproj", "*.fsproj", "*.vcxproj", "*.sln", "*.slnx"),
+    "target": ("cargo.toml", "pom.xml", "build.sbt"),
+    "dist": (
+        "package.json", "pyproject.toml", "setup.py", "setup.cfg", "cmakelists.txt",
+        "build.gradle", "build.gradle.kts", "gradlew", "makefile", "*.spec",
+    ),
+    "build": (
+        "package.json", "pyproject.toml", "setup.py", "setup.cfg", "cmakelists.txt",
+        "build.gradle", "build.gradle.kts", "gradlew", "makefile", "*.spec",
+        "pubspec.yaml", "*.xcodeproj",
+    ),
+    # A browser profile kept somewhere other than AppData.
+    "cache": ("preferences", "prefs.js"),
+}
+
+#: The same, for a folder that says so itself.
+REGENERABLE_CONTAINING: dict[str, str] = {"venv": "pyvenv.cfg"}
+
 #: Known folders captured by default, in report order.
 DEFAULT_KNOWN_FOLDERS: tuple[str, ...] = (
     "desktop",
@@ -141,9 +168,13 @@ DEFAULT_KNOWN_FOLDERS: tuple[str, ...] = (
 )
 
 #: Profile-root directories that are never treated as "other user data".
-PROFILE_DIRS_NOT_USER_DATA: frozenset[str] = frozenset(
+PROFILE_DIRS_NOT_USER_DATA: frozenset[str] = frozenset({"appdata", "intelgraphicsprofiles"})
+
+#: The links Windows keeps in a profile for programs from before Vista. Left
+#: out when they are those links. A real folder by one of these names was made
+#: by somebody, and "Templates" and "Recent" are names people do use.
+PROFILE_LEGACY_LINKS: frozenset[str] = frozenset(
     {
-        "appdata",
         "application data",
         "local settings",
         "cookies",
@@ -154,7 +185,6 @@ PROFILE_DIRS_NOT_USER_DATA: frozenset[str] = frozenset(
         "start menu",
         "templates",
         "my documents",
-        "intelgraphicsprofiles",
     }
 )
 
@@ -194,6 +224,9 @@ class ScanConfig:
     follow_reparse_points: bool = False
     extra_excludes: tuple[str, ...] = ()
     extra_includes: tuple[str, ...] = ()  # patterns that override an exclusion
+    #: Folders (or files) outside the usual places that the person asked for,
+    #: such as ``D:\\Photos``. A profile scan never sees those by itself.
+    extra_folders: tuple[str, ...] = ()
     #: Names of exclusion presets applied, for the report only (not matching).
     active_presets: tuple[str, ...] = ()
     #: Inventory installed software and Office. Costs a winget and a PowerShell
@@ -224,42 +257,76 @@ class ScanConfig:
     _exclude_cache: tuple[tuple[str, ...], tuple[str, ...]] | None = field(
         default=None, repr=False, compare=False
     )
+    _rules_cache: "_Rules | None" = field(default=None, repr=False, compare=False)
 
     def compiled_excludes(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return ``(segment_patterns, path_patterns)``, both lowercased."""
         if self._exclude_cache is None:
             patterns = list(EXCLUDE_ALWAYS) + list(self.extra_excludes)
-            if not self.include_regenerable:
-                patterns += list(EXCLUDE_REGENERABLE)
             segments = tuple(p.lower() for p in patterns if "/" not in p)
             full = tuple(p.lower().replace("\\", "/") for p in patterns if "/" in p)
             self._exclude_cache = (segments, full)
         return self._exclude_cache
 
-    def is_excluded(self, relative_posix: str, name: str) -> bool:
-        """True when a path (relative to the profile root) is excluded."""
+    def _rules(self) -> "_Rules":
+        """The patterns, ready to match. Made again when a setting changes."""
+        made_from = (self.extra_excludes, self.extra_includes, self.include_regenerable)
+        rules = self._rules_cache
+        if rules is None or rules.made_from != made_from:
+            self._exclude_cache = None
+            segments, full = self.compiled_excludes()
+            rules = _Rules(
+                made_from=made_from,
+                include=_Patterns(
+                    tuple(p.lower().replace("\\", "/") for p in self.extra_includes)
+                ),
+                exclude=_Patterns(segments + full),
+            )
+            self._rules_cache = rules
+        return rules
+
+    def is_excluded(
+        self,
+        relative_posix: str,
+        name: str,
+        *,
+        is_dir: bool | None = None,
+        siblings: Callable[[], set[str]] | None = None,
+        path: Path | None = None,
+    ) -> bool:
+        """True when a path (relative to the profile root) is excluded.
+
+        ``is_dir`` is whether it is a folder, when the caller knows.
+        ``siblings`` gives the lowercased names beside it and ``path`` where it
+        is, for the few names that mean one thing in a programming project and
+        another anywhere else. Without them such a folder is kept.
+        """
         lowered_name = name.lower()
-        lowered_path = relative_posix.lower()
         # Checked before --include: this exclusion is a guarantee about what a
-        # bundle can hold, not a default the user is overruling.
-        for pattern in EXCLUDE_CREDENTIAL_STORES:
-            if fnmatch.fnmatchcase(lowered_name, pattern.lower()):
-                return True
-        for pattern in self.extra_includes:
-            lowered_pattern = pattern.lower().replace("\\", "/")
-            if "/" in lowered_pattern:
-                if fnmatch.fnmatchcase(lowered_path, lowered_pattern):
-                    return False
-            elif fnmatch.fnmatchcase(lowered_name, lowered_pattern):
-                return False
-        segments, full = self.compiled_excludes()
-        for pattern in segments:
-            if fnmatch.fnmatchcase(lowered_name, pattern):
-                return True
-        for pattern in full:
-            if fnmatch.fnmatchcase(lowered_path, pattern):
-                return True
-        return False
+        # bundle can hold, not a default the user is overruling. They are all
+        # files: a folder called "Cookies" is somebody's recipes.
+        if is_dir is not True and lowered_name in _CREDENTIAL_STORES:
+            return True
+        lowered_path = relative_posix.lower()
+        rules = self._rules()
+        if rules.include.match(lowered_name, lowered_path):
+            return False
+        if rules.exclude.match(lowered_name, lowered_path):
+            return True
+        if self.include_regenerable or is_dir is False or lowered_name not in _REGENERABLE:
+            return False
+        if lowered_path.startswith("appdata/") or "/appdata/" in lowered_path:
+            return True
+        inside = REGENERABLE_CONTAINING.get(lowered_name)
+        if inside is not None:
+            return path is not None and os.path.exists(pathutil.extended(path / inside))
+        beside = REGENERABLE_BESIDE.get(lowered_name)
+        if beside is None:
+            return True
+        names = siblings() if siblings is not None else set()
+        return any(
+            fnmatch.fnmatchcase(other, pattern) for pattern in beside for other in names
+        )
 
     def with_excludes(self, patterns: tuple[str, ...] | list[str]) -> "ScanConfig":
         """A copy that also leaves out ``patterns``, for one item's own walk.
@@ -271,14 +338,57 @@ class ScanConfig:
         """
         if not patterns:
             return self
-        copy = dataclasses.replace(self, _exclude_cache=None)
+        copy = dataclasses.replace(self, _exclude_cache=None, _rules_cache=None)
         copy.extra_excludes = tuple(self.extra_excludes) + tuple(patterns)
         return copy
 
     def is_regenerable(self, name: str) -> bool:
         """True when a directory name is regenerable build/dependency output."""
-        lowered = name.lower()
-        return any(fnmatch.fnmatchcase(lowered, pattern.lower()) for pattern in EXCLUDE_REGENERABLE)
+        return name.lower() in _REGENERABLE
+
+
+_CREDENTIAL_STORES = frozenset(name.lower() for name in EXCLUDE_CREDENTIAL_STORES)
+_REGENERABLE = frozenset(name.lower() for name in EXCLUDE_REGENERABLE)
+
+
+class _Patterns:
+    """Many patterns, asked about once per file on a disk with a million files.
+
+    Most are plain names, which a set answers at once. The rest become two
+    regular expressions, one for names and one for paths.
+    """
+
+    __slots__ = ("_names", "_name_match", "_path_match")
+
+    def __init__(self, patterns: tuple[str, ...]):
+        names = [p for p in patterns if "/" not in p]
+        self._names = frozenset(p for p in names if not _has_wildcard(p))
+        self._name_match = _one_regex([p for p in names if _has_wildcard(p)])
+        self._path_match = _one_regex([p for p in patterns if "/" in p])
+
+    def match(self, name: str, path: str) -> bool:
+        return (
+            name in self._names
+            or (self._name_match is not None and self._name_match(name) is not None)
+            or (self._path_match is not None and self._path_match(path) is not None)
+        )
+
+
+def _has_wildcard(pattern: str) -> bool:
+    return any(character in pattern for character in "*?[")
+
+
+def _one_regex(patterns: list[str]):
+    if not patterns:
+        return None
+    return re.compile("|".join(f"(?:{fnmatch.translate(p)})" for p in patterns)).match
+
+
+@dataclass(slots=True)
+class _Rules:
+    made_from: tuple
+    include: _Patterns
+    exclude: _Patterns
 
 
 def config_for_item(config: ScanConfig, item: Any) -> ScanConfig:
@@ -321,6 +431,7 @@ def config_from_dict(data: dict[str, Any], base: ScanConfig | None = None) -> Sc
         "follow_reparse_points",
         "extra_excludes",
         "extra_includes",
+        "extra_folders",
         "measure_skipped",
         "include_software",
         "include_wifi",
@@ -336,7 +447,7 @@ def config_from_dict(data: dict[str, Any], base: ScanConfig | None = None) -> Sc
             continue  # not a ScanConfig field; handled where presets are resolved
         if key == "profile_root":
             value = Path(value)
-        elif key in {"known_folders", "extra_excludes", "extra_includes"}:
+        elif key in {"known_folders", "extra_excludes", "extra_includes", "extra_folders"}:
             value = tuple(value)
         setattr(config, key, value)
     config._exclude_cache = None
