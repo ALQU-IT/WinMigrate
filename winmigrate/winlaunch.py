@@ -62,11 +62,7 @@ def is_elevated() -> bool:
 
 def quote(argument: str) -> str:
     """Quote one argument for a Windows command line."""
-    if not argument:
-        return '""'
-    if not any(character in argument for character in ' \t"'):
-        return argument
-    return '"' + argument.replace('"', r"\"") + '"'
+    return subprocess.list2cmdline([argument])
 
 
 def launch(executable: Path, arguments: list[str]) -> bool:

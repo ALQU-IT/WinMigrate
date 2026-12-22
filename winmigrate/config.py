@@ -6,7 +6,7 @@ Exclusion patterns follow one simple rule so a user can predict them:
   excludes every directory with that name, ``*.tmp`` every file so named;
 * a pattern **with** ``/`` is matched (fnmatch-style, ``*`` crossing separators)
   against the path relative to the profile root, e.g.
-  ``AppData/Local/Temp/*``.
+  ``AppData/Local/Temp/*``. Backslashes work too.
 
 Matching is case-insensitive, because the filesystem being scanned is.
 """
@@ -231,8 +231,12 @@ class ScanConfig:
             patterns = list(EXCLUDE_ALWAYS) + list(self.extra_excludes)
             if not self.include_regenerable:
                 patterns += list(EXCLUDE_REGENERABLE)
-            segments = tuple(p.lower() for p in patterns if "/" not in p)
-            full = tuple(p.lower().replace("\\", "/") for p in patterns if "/" in p)
+            # Slashes first: "Documents\\Big\\*" is how a path is written on
+            # Windows, and sorted by its forward slashes it has none -- so it
+            # was taken for a file name and silently matched nothing.
+            patterns = [p.lower().replace("\\", "/") for p in patterns]
+            segments = tuple(p for p in patterns if "/" not in p)
+            full = tuple(p for p in patterns if "/" in p)
             self._exclude_cache = (segments, full)
         return self._exclude_cache
 

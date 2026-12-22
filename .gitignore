@@ -26,3 +26,7 @@ skills-lock.json
 # Build assets, drawn by build_assets.py rather than committed
 winmigrate.ico
 version_info.txt
+
+# Written by build_assets.py
+winmigrate/_build.py
+version_info_cli.txt

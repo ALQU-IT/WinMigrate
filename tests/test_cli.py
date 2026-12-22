@@ -72,7 +72,7 @@ def test_a_bad_config_file_exits_with_an_error_not_a_traceback(profile: Path, tm
     config.write_text("{oops", encoding="utf-8")
     code = main(["scan", "--profile-root", str(profile), "--config", str(config)])
     assert code == 2
-    assert "error:" in capsys.readouterr().out
+    assert "error:" in capsys.readouterr().err
 
 
 def test_log_file_is_written_when_asked(profile: Path, tmp_path: Path):

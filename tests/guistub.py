@@ -40,6 +40,16 @@ class Widget:
         self._packed = True
         self._text = kwargs.get("text", "")
         self._inserted: list[str] = []
+        self.protocols: dict[str, object] = {}
+        self.bindings: dict[str, object] = {}
+        self.master = args[0] if args else None
+        self._focused = ""
+
+    def protocol(self, name, handler=None):
+        self.protocols[name] = handler
+
+    def winfo_children(self):
+        return []
 
     # -- geometry
     def pack(self, **kwargs):
@@ -75,8 +85,8 @@ class Widget:
         return self._kw.get("state")
 
     # -- everything the window calls on something
-    def bind(self, *args, **kwargs):
-        pass
+    def bind(self, sequence=None, handler=None, *args, **kwargs):
+        self.bindings[sequence] = handler
 
     def bind_all(self, *args, **kwargs):
         pass
@@ -115,8 +125,16 @@ class Widget:
     def see(self, *args):
         """Scrolling to the newest line. Nothing to scroll here."""
 
-    def focus(self):
-        return ""
+    def focus(self, item=None):
+        if item is not None:
+            self._focused = item
+        return self._focused
+
+    def selection_set(self, *items):
+        pass
+
+    def yview_moveto(self, fraction):
+        pass
 
     def identify_region(self, x, y):
         return "cell"

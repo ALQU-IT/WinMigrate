@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -199,13 +200,11 @@ def quote(argument: str) -> str:
 
     ShellExecuteW takes the arguments as a single string, so a profile path with
     a space in it -- which is most of them -- has to be quoted or it arrives as
-    two arguments.
+    two arguments. Python's own quoting, because the rules have a trap: a
+    backslash before the closing quote escapes it, so ``"D:\\My Files\\"`` runs
+    on into the next argument.
     """
-    if not argument:
-        return '""'
-    if not any(ch in argument for ch in ' \t"'):
-        return argument
-    return '"' + argument.replace('"', r"\"") + '"'
+    return subprocess.list2cmdline([argument])
 
 
 def relaunch_as_admin(arguments: list[str]) -> bool:
@@ -368,6 +367,7 @@ def forward_arguments(
     include_software: bool = True,
     include_notepad: bool = True,
     compression: str = "auto",
+    log_file: str = "",
 ) -> list[str]:
     """The first page's choices, as arguments for the relaunched copy.
 
@@ -397,6 +397,9 @@ def forward_arguments(
         arguments.append("--no-notepad")
     if compression and compression != "auto":
         arguments += ["--compression", compression]
+    if log_file:
+        # Absolute: the elevated copy starts in another folder.
+        arguments += ["--log-file", os.path.abspath(log_file)]
     return arguments
 
 
@@ -438,4 +441,5 @@ def arguments_for(options: dict) -> list[str]:
         include_software=options.get("include_software", True) is not False,
         include_notepad=options.get("include_notepad", True) is not False,
         compression=options.get("compression") or "auto",
+        log_file=options.get("log_file") or "",
     )

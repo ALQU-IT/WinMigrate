@@ -22,6 +22,7 @@ Three things this window does that a console does not have to think about:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import queue
@@ -31,7 +32,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from .. import capture as capture_mod
+from .. import capture as capture_mod, logging_setup, unpacked
 from ..capture import CaptureOptions
 from ..config import ScanConfig
 from ..manifest import detect_source_machine
@@ -112,10 +113,10 @@ def scrub_tcl_environment() -> None:
 TCL_ADVICE = (
     "WinMigrate could not start its window because Tcl/Tk, the toolkit it draws "
     "with, could not be loaded.\n\n"
-    "If you are running WinMigrate.exe from inside a .zip, extract the whole "
-    "folder to a real location first and run it from there. The program needs "
-    "the files that sit next to it.\n\n"
-    "The command-line version does not use Tcl/Tk and will work either way:\n"
+    "WinMigrate unpacks itself into your local application data folder when it "
+    "starts. A full disk, or security software that removed part of it, causes "
+    "this. Free some space or allow WinMigrate, then start it again.\n\n"
+    "The command-line version does not use Tcl/Tk:\n"
     "    winmigrate-cli.exe scan\n\n"
     "Details: {error}"
 )
@@ -139,8 +140,15 @@ def run(options: dict | None = None) -> int:
     # Before the window, before tkinter: the failures worth having a log for
     # include the one where no window appears at all.
     if options.get("log_file"):
-        # winmigrate gui --log-file: the command line configured it already.
+        # winmigrate gui --log-file. The command line has opened it already;
+        # WinMigrate.exe has not, and used to leave no log at all.
         log_path = Path(options["log_file"])
+        if not logging_setup.is_logging_to(log_path):
+            try:
+                logging_setup.configure(log_path)
+                logging_setup.log_start_banner("window")
+            except OSError as exc:
+                log_path = runlog.begin("window", {"log asked for": f"{log_path}: {exc}"})
     else:
         log_path = runlog.begin(
             "window",
@@ -172,6 +180,7 @@ def run(options: dict | None = None) -> int:
         # than as a PyInstaller crash dialog quoting search paths.
         fatal(TCL_ADVICE.format(error=exc))
         return 2
+    threading.Thread(target=unpacked.look_after, daemon=True).start()
     WinMigrateWizard(root, options)
     root.mainloop()
     return 0
@@ -233,6 +242,20 @@ def typeset(text: str) -> str:
     )
 
 
+class Stopped(Exception):
+    """Raised inside a worker when the user asked for it to stop."""
+
+
+def stoppable(function: Any, stop: threading.Event) -> dict:
+    """``cancel=stop`` for a function that takes it, and nothing for one that
+    does not."""
+    try:
+        takes = "cancel" in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        takes = False
+    return {"cancel": stop} if takes else {}
+
+
 class WinMigrateWizard:
     """The window, its pages, and the two background workers."""
 
@@ -279,13 +302,28 @@ class WinMigrateWizard:
         self.log_path = Path(options["log_path"]) if options.get("log_path") else None
         self._capture_total = 1
         self._capture_done = 0
+        #: Set to ask the running backup or restore to stop. The window closes
+        #: when the worker says it has, not before: it is still tidying up.
+        self._stop = threading.Event()
+        self._closing = False
+        self._verifying = False
 
         root.title("WinMigrate")
         # Scaling first: it decides how large the window's own points are, so
         # a size chosen before it would be a size in the wrong units.
         self.scaling = desktop.apply_scaling(root)
-        desktop.centre(root, theme.WINDOW_WIDTH, theme.WINDOW_HEIGHT)
-        root.minsize(820, 560)
+        # Fonts are measured in points and grow with the display by themselves.
+        # Everything else in the window is measured in pixels and does not, so
+        # at 200% twice the text was being fitted into the same thousand
+        # pixels. This is what one of the design's pixels is worth here.
+        self.ui_scale = max(
+            1.0, self.scaling / (desktop.BASE_DPI / desktop.POINTS_PER_INCH)
+        )
+        width, height = desktop.fit_to_screen(
+            root, self._px(theme.WINDOW_WIDTH), self._px(theme.WINDOW_HEIGHT)
+        )
+        desktop.centre(root, width, height)
+        root.minsize(min(width, self._px(820)), min(height, self._px(560)))
         desktop.set_icon(root)
 
         self.family = theme.font_family()
@@ -295,14 +333,13 @@ class WinMigrateWizard:
         self.dark = theme.detect_dark_mode()
         self.palette = theme.palette_for(self.dark)
         self.style = ttk.Style(root)
-        theme.apply(self.style, self.family, self.palette)
+        theme.apply(self.style, self.family, self.palette, self.ui_scale)
         # After apply(), which sets the colours these are drawn from, and needs
         # the tkinter module because the artwork is a photo image.
-        theme.round_buttons(self.style, tk, self.palette)
+        theme.round_buttons(self.style, tk, self.palette, self.ui_scale)
         # Scaling was set before any of this; the tick box is drawn at the size
         # it will be shown, because unlike a button it cannot stretch.
-        theme.tick_boxes(self.style, tk, self.palette,
-                         self.scaling / (desktop.BASE_DPI / desktop.POINTS_PER_INCH))
+        theme.tick_boxes(self.style, tk, self.palette, self.ui_scale)
         root.configure(background=self.palette.wash_top)
         log.info("theme: %s", "dark" if self.dark else "light")
 
@@ -315,10 +352,23 @@ class WinMigrateWizard:
         # have to match that branch before anybody has clicked anything.
         self._sync_mode_options()
         self._bind_keys()
+        # The X in the corner, Alt+F4 and "Close window" on the taskbar. With
+        # no handler Tk destroys the window on the spot, and a backup half
+        # written went with it, without a question.
+        root.protocol("WM_DELETE_WINDOW", self._cancel)
         self._show(Step.CHOOSE)
         self.root.after(80, self._drain_events)
 
     # --- the frame around every page ---------------------------------------
+    def _px(self, value: Any) -> Any:
+        """One of the design's pixel measurements, at this display's scaling.
+
+        Takes a number or a pair of them, as ``padx`` and ``pady`` do.
+        """
+        if isinstance(value, tuple):
+            return tuple(self._px(part) for part in value)
+        return round(value * self.ui_scale)
+
     def _build_chrome(self) -> None:
         """The window's furniture: the wash, the three panels, and the rail.
 
@@ -344,18 +394,18 @@ class WinMigrateWizard:
         )
         self.backdrop_canvas.pack(fill="both", expand=True)
         self.backdrop = glass.Backdrop(
-            self.backdrop_canvas, self.palette, theme.CARD_RADIUS
+            self.backdrop_canvas, self.palette, self._px(theme.CARD_RADIUS)
         )
 
         body = ttk.Frame(self.backdrop_canvas, style="Page.TFrame")
 
         self.rail = ttk.Frame(self.backdrop_canvas, style="Rail.TFrame",
-                              width=theme.RAIL_WIDTH)
+                              width=self._px(theme.RAIL_WIDTH))
         ttk.Label(self.rail, text="WinMigrate", style="RailTitle.TLabel").pack(
-            anchor="w", padx=18, pady=(22, 2)
+            anchor="w", padx=self._px(18), pady=self._px((22, 2))
         )
         ttk.Label(self.rail, text="profile backup", style="RailNote.TLabel").pack(
-            anchor="w", padx=18, pady=(0, 18)
+            anchor="w", padx=self._px(18), pady=self._px((0, 18))
         )
         self.rail_labels: list[Any] = []
         from .wizard import RAIL_LABELS, progress_steps
@@ -367,7 +417,7 @@ class WinMigrateWizard:
             # Filled across the rail rather than sized to its text, so the step
             # the user is on reads as a selected row instead of a stray
             # coloured word.
-            label.pack(fill="x", padx=10, pady=2)
+            label.pack(fill="x", padx=self._px(10), pady=self._px(2))
             self.rail_labels.append(label)
 
         # Pinned to the bottom of the rail rather than mentioned once at the
@@ -385,16 +435,18 @@ class WinMigrateWizard:
             cursor="hand2",
         )
         if self.log_path is not None:
-            self.log_label.pack(side="bottom", anchor="w", padx=12, pady=(0, 14))
+            self.log_label.pack(side="bottom", anchor="w", padx=self._px(12), pady=self._px((0, 14)))
 
         head = ttk.Frame(body, style="Page.TFrame")
-        head.pack(fill="x", padx=theme.PAD, pady=(22, 0))
-        self.title_label = ttk.Label(head, text="", style="Title.TLabel")
+        head.pack(fill="x", padx=self._px(theme.PAD), pady=self._px((22, 0)))
+        self.title_label = ttk.Label(
+            head, text="", style="Title.TLabel", wraplength=self._px(720), justify="left"
+        )
         self.title_label.pack(anchor="w")
         self.subtitle_label = ttk.Label(
-            head, text="", style="Subtitle.TLabel", wraplength=640, justify="left"
+            head, text="", style="Subtitle.TLabel", wraplength=self._px(640), justify="left"
         )
-        self.subtitle_label.pack(anchor="w", pady=(8, 0))
+        self.subtitle_label.pack(anchor="w", pady=self._px((8, 0)))
         # A one-pixel line in the rule colour, not a ttk.Separator: every theme
         # draws that as a groove -- a grey line over a white one -- whatever
         # colour it is given, which on a frosted page reads as an engraved
@@ -402,7 +454,7 @@ class WinMigrateWizard:
         self.tk.Frame(
             body, height=1, background=self.palette.rule,
             highlightthickness=0, borderwidth=0,
-        ).pack(fill="x", padx=theme.PAD, pady=16)
+        ).pack(fill="x", padx=self._px(theme.PAD), pady=self._px(16))
 
         # A viewport, not a frame. A page is as tall as its content, the panel
         # is as tall as the window, and when the first exceeds the second the
@@ -411,7 +463,7 @@ class WinMigrateWizard:
         # the exported files" off the end of the passwords page, where it was
         # both invisible and ticked.
         holder = ttk.Frame(body, style="Page.TFrame")
-        holder.pack(fill="both", expand=True, padx=theme.PAD, pady=(0, 16))
+        holder.pack(fill="both", expand=True, padx=self._px(theme.PAD), pady=self._px((0, 16)))
         surfaces = theme.surfaces_for(self.palette)
         self.page_canvas = self.tk.Canvas(
             holder, highlightthickness=0, borderwidth=0, background=surfaces.page
@@ -442,22 +494,22 @@ class WinMigrateWizard:
 
         inner = ttk.Frame(self.backdrop_canvas, style="Band.TFrame")
         self.hint = ttk.Label(inner, text="", style="BandHint.TLabel")
-        self.hint.pack(side="left", padx=theme.PAD)
+        self.hint.pack(side="left", padx=self._px(theme.PAD))
         # The one button the page is asking for is filled with the accent; the
         # other two are outlines. A row of three identical buttons makes
         # somebody read all three to find out which one means "carry on".
         self.next_button = self.ttk.Button(
             inner, text="Next", style="Accent.TButton", command=self._go_next
         )
-        self.next_button.pack(side="right", padx=(0, theme.PAD))
+        self.next_button.pack(side="right", padx=self._px((0, theme.PAD)))
         self.back_button = self.ttk.Button(
             inner, text="Back", style="Wizard.TButton", command=self._go_back
         )
-        self.back_button.pack(side="right", padx=(0, 8))
+        self.back_button.pack(side="right", padx=self._px((0, 8)))
         self.cancel_button = self.ttk.Button(
             inner, text="Cancel", style="Wizard.TButton", command=self._cancel
         )
-        self.cancel_button.pack(side="right", padx=(0, 8))
+        self.cancel_button.pack(side="right", padx=self._px((0, 8)))
         self._cancel_shown = True
 
         # Embedded rather than packed, so the canvas can place them over the
@@ -487,6 +539,30 @@ class WinMigrateWizard:
         width = int(getattr(event, "width", 0) or self.page_canvas.winfo_width())
         if width > 1:
             self.page_canvas.itemconfigure(self._page_window, width=width)
+            self._fit_text(self.page_area, width)
+            self._fit_text(self.title_label.master, width)
+
+    def _fit_text(self, parent: Any, width: int) -> None:
+        """Wrap text to the page when the page is narrower than it was designed.
+
+        A label wraps at a fixed length. On a small screen at a high scaling
+        the window cannot be as wide as it asks to be, and the end of every
+        line ran off the page.
+        """
+        for child in parent.winfo_children():
+            if child.winfo_class() == "TLabel":
+                wanted = getattr(child, "designed_wrap", None)
+                if wanted is None:
+                    try:
+                        wanted = int(str(child.cget("wraplength")) or 0)
+                    except ValueError:
+                        wanted = 0
+                    child.designed_wrap = wanted
+                if wanted:
+                    room = width - self._px(theme.INDENT + 8)
+                    child.configure(wraplength=max(self._px(120), min(wanted, room)))
+            else:
+                self._fit_text(child, width)
 
     def _page_scrolled(self, first: str, last: str) -> None:
         """Show the scrollbar only when there is something to scroll.
@@ -557,10 +633,10 @@ class WinMigrateWizard:
         if width <= 1 or height <= 1:  # not laid out yet
             return
 
-        gap = theme.CARD_GAP
+        gap = self._px(theme.CARD_GAP)
         surfaces = theme.surfaces_for(self.palette)
-        rail_right = gap + theme.RAIL_WIDTH
-        band_top = height - gap - self.FOOTER_HEIGHT
+        rail_right = gap + self._px(theme.RAIL_WIDTH)
+        band_top = height - gap - self._px(self.FOOTER_HEIGHT)
         body_bottom = band_top - gap
         page_left = rail_right + gap
         page_right = width - gap
@@ -573,7 +649,7 @@ class WinMigrateWizard:
 
         # Inset by the corner radius so a panel's rounded corner is not clipped
         # off by the square frame sitting inside it.
-        inset = theme.CARD_RADIUS // 2
+        inset = self._px(theme.CARD_RADIUS) // 2
         for name, (x0, y0, x1, y1) in (
             ("rail", (gap, gap, rail_right, body_bottom)),
             ("page", (page_left, gap, page_right, body_bottom)),
@@ -598,6 +674,44 @@ class WinMigrateWizard:
         self.root.bind("<Return>", self._on_return)
         self.root.bind("<KP_Enter>", self._on_return)
         self.root.bind("<Escape>", lambda _event: self._cancel())
+
+    def _bind_list_keys(self, tree: Any, toggle: Any) -> None:
+        """Let a list be ticked without a mouse: arrows to move, Space to tick.
+
+        Without this somebody who works from the keyboard, or with a screen
+        reader, could reach the list and change nothing in it.
+        """
+        def space(_event: Any) -> str:
+            row = tree.focus()
+            if row:
+                toggle(row)
+            return "break"
+
+        def arrived(_event: Any) -> None:
+            rows = tree.get_children()
+            if rows and not tree.focus():
+                tree.focus(rows[0])
+                tree.selection_set(rows[0])
+
+        tree.bind("<space>", space)
+        tree.bind("<FocusIn>", arrived)
+
+    @staticmethod
+    def _keep_place(tree: Any, fill: Any) -> None:
+        """Refill a list without losing where the user was in it.
+
+        Every tick redraws the list, and a redrawn list starts at the top: a
+        tick on row twenty threw the reader back to row one.
+        """
+        seen = tree.yview()
+        focused = tree.focus()
+        tree.delete(*tree.get_children())
+        fill()
+        if focused and focused in tree.get_children():
+            tree.focus(focused)
+            tree.selection_set(focused)
+        if seen:
+            tree.yview_moveto(seen[0])
 
     def _on_return(self, event=None) -> None:
         widget = getattr(event, "widget", None)
@@ -694,9 +808,9 @@ class WinMigrateWizard:
                 variable=self.mode_var,
                 style="Wizard.TRadiobutton",
                 command=self._mode_changed,
-            ).pack(anchor="w", pady=(14, 0))
-            ttk.Label(page, text="" + blurb, style="Hint.TLabel", wraplength=600,
-                      justify="left").pack(anchor="w", padx=(theme.INDENT, 0))
+            ).pack(anchor="w", pady=self._px((14, 0)))
+            ttk.Label(page, text="" + blurb, style="Hint.TLabel", wraplength=self._px(600),
+                      justify="left").pack(anchor="w", padx=self._px((theme.INDENT, 0)))
             if value == Mode.RESTORE.value:
                 # Ticked before anything has been typed, because agreeing to it
                 # restarts the program: asking later would throw away the
@@ -721,11 +835,11 @@ class WinMigrateWizard:
                     "taskbar still come back \u2014 the programs are listed for you "
                     "to install yourself.",
                     style="Hint.TLabel",
-                    wraplength=600,
+                    wraplength=self._px(600),
                     justify="left",
                 )
-                self.admin_check.pack(anchor="w", pady=(6, 0), padx=(26, 0))
-                self.admin_hint.pack(anchor="w", padx=(26 + theme.INDENT, 0))
+                self.admin_check.pack(anchor="w", pady=self._px((6, 0)), padx=self._px((26, 0)))
+                self.admin_hint.pack(anchor="w", padx=self._px((26 + theme.INDENT, 0)))
             if value == Mode.RESTORE.value and self.found_bundles:
                 found = defaults.describe_bundle_file(self.found_bundles[0])
                 extra = (
@@ -736,28 +850,28 @@ class WinMigrateWizard:
                     page,
                     text=f"Found here: {found}{extra}",
                     style="Good.TLabel",
-                    wraplength=600,
+                    wraplength=self._px(600),
                     justify="left",
-                ).pack(anchor="w", padx=(theme.INDENT, 0))
+                ).pack(anchor="w", padx=self._px((theme.INDENT, 0)))
 
     def _page_source(self, page: Any) -> None:
         tk, ttk = self.tk, self.ttk
         ttk.Label(page, text="Backup file", style="Body.TLabel").pack(anchor="w")
         row = ttk.Frame(page, style="Page.TFrame")
-        row.pack(fill="x", pady=(4, 2))
+        row.pack(fill="x", pady=self._px((4, 2)))
         self.bundle_var = tk.StringVar(value="")
         ttk.Entry(row, textvariable=self.bundle_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Browse…", command=self._pick_bundle).pack(side="left", padx=(8, 0))
+        ttk.Button(row, text="Browse…", command=self._pick_bundle).pack(side="left", padx=self._px((8, 0)))
         self.bundle_summary = ttk.Label(
-            page, text="", style="Hint.TLabel", wraplength=620, justify="left"
+            page, text="", style="Hint.TLabel", wraplength=self._px(620), justify="left"
         )
-        self.bundle_summary.pack(anchor="w", pady=(6, 18))
+        self.bundle_summary.pack(anchor="w", pady=self._px((6, 18)))
 
         ttk.Label(
             page, text="The backup's password", style="Body.TLabel"
         ).pack(anchor="w")
         self.bundle_passphrase = ttk.Entry(page, show="•")
-        self.bundle_passphrase.pack(fill="x", pady=(4, 6))
+        self.bundle_passphrase.pack(fill="x", pady=self._px((4, 6)))
         self.bundle_passphrase.bind("<KeyRelease>", lambda _e: self._refresh_buttons())
         self.reveal_bundle_password = self._reveal_toggle(page, self.bundle_passphrase)
         ttk.Label(
@@ -765,9 +879,9 @@ class WinMigrateWizard:
             text="Used only to open the backup and read what is in it. Nothing is "
             "written to this machine until you have chosen what to put back.",
             style="Hint.TLabel",
-            wraplength=620,
+            wraplength=self._px(620),
             justify="left",
-        ).pack(anchor="w", pady=(4, 0))
+        ).pack(anchor="w", pady=self._px((4, 0)))
 
     #: The item lists' columns: name, heading, width, anchor, stretch. The widths
     #: add up to less than the narrowest page, which is the whole point of
@@ -824,7 +938,7 @@ class WinMigrateWizard:
             selectforeground=self.palette.accent_ink,
             borderwidth=0, highlightthickness=1,
             highlightbackground=self.palette.rule, highlightcolor=self.palette.accent,
-            padx=10, pady=8,
+            padx=self._px(10), pady=self._px(8),
             # "TkFixedFont" is a named font and must be passed as a name: in a
             # tuple it is read as a family of that name, which does not exist.
             font="TkFixedFont" if monospace else (self.family, theme.BODY_SIZE),
@@ -856,11 +970,12 @@ class WinMigrateWizard:
         columns = columns or self.ITEM_COLUMNS
         tree = ttk.Treeview(
             holder, columns=[c[0] for c in columns], show="headings",
-            selectmode="none", style="Wizard.Treeview", height=rows or self.ITEM_ROWS,
+            selectmode="browse", style="Wizard.Treeview", height=rows or self.ITEM_ROWS,
         )
         for name, heading, width, anchor, stretch in columns:
             tree.heading(name, text=heading)
-            tree.column(name, width=width, minwidth=24, anchor=anchor, stretch=stretch)
+            tree.column(name, width=self._px(width), minwidth=self._px(24),
+                        anchor=anchor, stretch=stretch)
         bar = ttk.Scrollbar(
             holder, orient="vertical", command=tree.yview,
             style="Wizard.Vertical.TScrollbar",
@@ -897,7 +1012,7 @@ class WinMigrateWizard:
         ttk.Checkbutton(
             page, text="Show what I typed", variable=shown, command=apply,
             style="Wizard.TCheckbutton",
-        ).pack(anchor="w", pady=(0, 4))
+        ).pack(anchor="w", pady=self._px((0, 4)))
         shown.apply = apply  # type: ignore[attr-defined] -- for _hide_passwords
         self._reveal_toggles = [*getattr(self, "_reveal_toggles", []), shown]
         return shown
@@ -935,7 +1050,7 @@ class WinMigrateWizard:
     def _page_opening(self, page: Any) -> None:
         ttk = self.ttk
         self.open_bar = ttk.Progressbar(page, mode="indeterminate")
-        self.open_bar.pack(fill="x", pady=(30, 14))
+        self.open_bar.pack(fill="x", pady=self._px((30, 14)))
         self.open_status = ttk.Label(page, text="Checking the file…", style="Body.TLabel")
         self.open_status.pack(anchor="w")
 
@@ -944,14 +1059,15 @@ class WinMigrateWizard:
         self.restore_tree = self._item_list(page)
         self.restore_tree.tag_configure("secret", foreground=self.palette.secret)
         self.restore_tree.bind("<Button-1>", self._on_restore_tree_click)
+        self._bind_list_keys(self.restore_tree, self._toggle_restore_item)
 
         row = ttk.Frame(page, style="Page.TFrame")
-        row.pack(fill="x", pady=(10, 4))
+        row.pack(fill="x", pady=self._px((10, 4)))
         ttk.Button(row, text="Select all", command=lambda: self._set_all_restore(True)).pack(
             side="left"
         )
         ttk.Button(row, text="Select none", command=lambda: self._set_all_restore(False)).pack(
-            side="left", padx=8
+            side="left", padx=self._px(8)
         )
         self.restore_total = self.ttk.Label(row, text="", style="Body.TLabel")
         self.restore_total.pack(side="right")
@@ -960,7 +1076,7 @@ class WinMigrateWizard:
         tk, ttk = self.tk, self.ttk
         ttk.Label(page, text="Put the files into", style="Body.TLabel").pack(anchor="w")
         row = ttk.Frame(page, style="Page.TFrame")
-        row.pack(fill="x", pady=(4, 2))
+        row.pack(fill="x", pady=self._px((4, 2)))
         self.destination_var = tk.StringVar(value="")
         destination_entry = ttk.Entry(row, textvariable=self.destination_var)
         destination_entry.pack(side="left", fill="x", expand=True)
@@ -970,7 +1086,7 @@ class WinMigrateWizard:
         destination_entry.bind("<FocusOut>", lambda _e: self._refresh_restore_summary())
         destination_entry.bind("<Return>", self._destination_entered)
         ttk.Button(row, text="Change…", command=self._pick_destination).pack(
-            side="left", padx=(8, 0)
+            side="left", padx=self._px((8, 0))
         )
         ttk.Label(
             page,
@@ -978,9 +1094,9 @@ class WinMigrateWizard:
             "goes. Point it somewhere else to unpack a backup without touching your "
             "own files.",
             style="Hint.TLabel",
-            wraplength=620,
+            wraplength=self._px(620),
             justify="left",
-        ).pack(anchor="w", pady=(0, 16))
+        ).pack(anchor="w", pady=self._px((0, 16)))
 
         self.dry_run_var = tk.BooleanVar(value=False)
         self.overwrite_var = tk.BooleanVar(value=False)
@@ -993,7 +1109,7 @@ class WinMigrateWizard:
             page, text="Replace files that are already here and differ",
             variable=self.overwrite_var, style="Wizard.TCheckbutton",
             command=self._refresh_restore_summary,
-        ).pack(anchor="w", pady=(6, 0))
+        ).pack(anchor="w", pady=self._px((6, 0)))
         # A restore changes more than files, and the window was not saying so.
         # The command line has always had --no-apply-settings; this is the same
         # choice, made where the person can see what it covers.
@@ -1003,38 +1119,38 @@ class WinMigrateWizard:
             text="Also put back settings that need no sign-in",
             variable=self.apply_settings_var, style="Wizard.TCheckbutton",
             command=self._refresh_restore_summary,
-        ).pack(anchor="w", pady=(6, 0))
+        ).pack(anchor="w", pady=self._px((6, 0)))
         ttk.Label(
             page,
             text="Wi-Fi networks, printers, mapped drives and your own "
             "environment variables. Nothing that needs a password or a licence: "
             "those stay on the list at the end for you to do.",
             style="Hint.TLabel",
-            wraplength=620,
+            wraplength=self._px(620),
             justify="left",
-        ).pack(anchor="w", padx=(theme.INDENT, 0))
+        ).pack(anchor="w", padx=self._px((theme.INDENT, 0)))
         ttk.Label(
             page,
             text="Off, your own version of a file is kept and the backup's copy "
             "is left out. Identical files are skipped either way.",
             style="Hint.TLabel",
-            wraplength=620,
+            wraplength=self._px(620),
             justify="left",
-        ).pack(anchor="w", padx=(theme.INDENT, 0))
+        ).pack(anchor="w", padx=self._px((theme.INDENT, 0)))
 
         self.restore_summary = ttk.Label(
-            page, text="", style="Body.TLabel", justify="left", wraplength=640
+            page, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.restore_summary.pack(anchor="w", pady=(18, 0))
+        self.restore_summary.pack(anchor="w", pady=self._px((18, 0)))
 
     def _page_restoring(self, page: Any) -> None:
         ttk = self.ttk
         self.restore_bar = ttk.Progressbar(page, mode="determinate", maximum=1000)
-        self.restore_bar.pack(fill="x", pady=(30, 14))
+        self.restore_bar.pack(fill="x", pady=self._px((30, 14)))
         self.restore_status = ttk.Label(page, text="Starting…", style="Body.TLabel")
         self.restore_status.pack(anchor="w")
-        self.restore_detail = ttk.Label(page, text="", style="Hint.TLabel", wraplength=640)
-        self.restore_detail.pack(anchor="w", pady=(6, 0))
+        self.restore_detail = ttk.Label(page, text="", style="Hint.TLabel", wraplength=self._px(640))
+        self.restore_detail.pack(anchor="w", pady=self._px((6, 0)))
 
     def _page_software(self, page: Any) -> None:
         """What is about to be installed, and the way past it.
@@ -1046,15 +1162,15 @@ class WinMigrateWizard:
         """
         ttk = self.ttk
         self.software_text = ttk.Label(
-            page, text="", style="Body.TLabel", justify="left", wraplength=640
+            page, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.software_text.pack(anchor="w", pady=(6, 8))
+        self.software_text.pack(anchor="w", pady=self._px((6, 8)))
         # One box for the usual answer -- everything -- above a list for the
         # other one. Somebody moving house wants all of it back; somebody
         # taking the chance to leave half of it behind can untick what they
         # no longer use, and until now could only take all or nothing.
         row = ttk.Frame(page, style="Page.TFrame")
-        row.pack(fill="x", pady=(0, 4))
+        row.pack(fill="x", pady=self._px((0, 4)))
         self.software_all = self.tk.BooleanVar(value=True)
         ttk.Checkbutton(
             row, text="All programs", variable=self.software_all,
@@ -1065,39 +1181,40 @@ class WinMigrateWizard:
         self.software_count.pack(side="right")
         self.software_tree = self._item_list(page, self.SOFTWARE_COLUMNS, rows=8)
         self.software_tree.bind("<Button-1>", self._on_software_click)
+        self._bind_list_keys(self.software_tree, self._toggle_software)
         self.software_note = ttk.Label(
-            page, text="", style="Hint.TLabel", justify="left", wraplength=640
+            page, text="", style="Hint.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.software_note.pack(anchor="w", pady=(8, 0))
+        self.software_note.pack(anchor="w", pady=self._px((8, 0)))
         ttk.Button(
             page, text="Skip this \u2014 I will install them myself",
             command=lambda: self._show(Step.RESTORE_DONE),
-        ).pack(anchor="w", pady=(8, 0))
+        ).pack(anchor="w", pady=self._px((8, 0)))
 
     def _page_installing(self, page: Any) -> None:
         ttk = self.ttk
         self.install_bar = ttk.Progressbar(page, mode="indeterminate")
-        self.install_bar.pack(fill="x", pady=(24, 12))
+        self.install_bar.pack(fill="x", pady=self._px((24, 12)))
         self.install_status = ttk.Label(page, text="Starting\u2026", style="Body.TLabel",
-                                        wraplength=640, justify="left")
+                                        wraplength=self._px(640), justify="left")
         self.install_status.pack(anchor="w")
         # winget's own output, which lines things up in columns and draws its
         # progress bars out of characters: the one place a fixed-width font is
         # the right one.
         self.install_output, _holder = self._text_box(
-            page, height=9, wrap="word", monospace=True, pady=(10, 0)
+            page, height=9, wrap="word", monospace=True, pady=self._px((10, 0))
         )
         self.install_stop_button = ttk.Button(
             page, text="Stop installing", command=self._stop_install
         )
-        self.install_stop_button.pack(anchor="w", pady=(10, 0))
+        self.install_stop_button.pack(anchor="w", pady=self._px((10, 0)))
 
     def _page_restore_done(self, page: Any) -> None:
         ttk = self.ttk
         self.restore_done_text = ttk.Label(
-            page, text="", style="Body.TLabel", justify="left", wraplength=640
+            page, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.restore_done_text.pack(anchor="w", pady=(6, 8))
+        self.restore_done_text.pack(anchor="w", pady=self._px((6, 8)))
         self.reinstall_button = ttk.Button(
             page, text="Open the reinstall folder…", command=self._open_reinstall_folder
         )
@@ -1116,9 +1233,9 @@ class WinMigrateWizard:
         # (and the person, in Settings) changes the answer.
         self.defaults_frame = ttk.Frame(page, style="Page.TFrame")
         self.defaults_label = ttk.Label(
-            self.defaults_frame, text="", style="Body.TLabel", justify="left", wraplength=640
+            self.defaults_frame, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.defaults_label.pack(anchor="w", pady=(0, 4))
+        self.defaults_label.pack(anchor="w", pady=self._px((0, 4)))
         self.default_app_buttons: list[Any] = []
         # Opt-in: Windows' own default-apps policy sets them all at the next
         # sign-in. Asked for by the person, never assumed.
@@ -1126,9 +1243,9 @@ class WinMigrateWizard:
             self.defaults_frame, text="", command=self._take_over_defaults
         )
         self.defaults_result = ttk.Label(
-            self.defaults_frame, text="", style="Hint.TLabel", justify="left", wraplength=640
+            self.defaults_frame, text="", style="Hint.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.defaults_result.pack(anchor="w", side="bottom", pady=(2, 0))
+        self.defaults_result.pack(anchor="w", side="bottom", pady=self._px((2, 0)))
         self.defaults_plan: Any = None
         self.followup_box, self.followup_holder = self._text_box(page, height=10, wrap="word")
 
@@ -1136,23 +1253,23 @@ class WinMigrateWizard:
         tk, ttk = self.tk, self.ttk
         ttk.Label(page, text="Profile to back up", style="Body.TLabel").pack(anchor="w")
         row = ttk.Frame(page, style="Page.TFrame")
-        row.pack(fill="x", pady=(4, 2))
+        row.pack(fill="x", pady=self._px((4, 2)))
         self.profile_var = tk.StringVar(value=self.data.profile_root)
         ttk.Entry(row, textvariable=self.profile_var).pack(
             side="left", fill="x", expand=True
         )
         ttk.Button(row, text="Change…", command=self._pick_profile).pack(
-            side="left", padx=(8, 0)
+            side="left", padx=self._px((8, 0))
         )
         ttk.Label(
             page,
             text="Detected automatically. Change it only to back up a different account.",
             style="Hint.TLabel",
-        ).pack(anchor="w", pady=(0, 18))
+        ).pack(anchor="w", pady=self._px((0, 18)))
 
         ttk.Label(page, text="Options", style="Body.TLabel").pack(anchor="w")
         options = ttk.Frame(page, style="Page.TFrame")
-        options.pack(fill="x", pady=(6, 0))
+        options.pack(fill="x", pady=self._px((6, 0)))
 
         self.use_vss = tk.BooleanVar(value=self.options.get("use_vss", True))
         self.files_only = tk.BooleanVar(value=self.options.get("files_only", False))
@@ -1185,24 +1302,24 @@ class WinMigrateWizard:
             ttk.Checkbutton(
                 page, text=text, variable=var, style="Wizard.TCheckbutton",
                 command=self._refresh_buttons,
-            ).pack(anchor="w", pady=(8, 0))
-            ttk.Label(page, text=hint, style="Hint.TLabel", wraplength=600,
-                      justify="left").pack(anchor="w", padx=(theme.INDENT, 0))
+            ).pack(anchor="w", pady=self._px((8, 0)))
+            ttk.Label(page, text=hint, style="Hint.TLabel", wraplength=self._px(600),
+                      justify="left").pack(anchor="w", padx=self._px((theme.INDENT, 0)))
 
-        self.elevation_note = ttk.Label(page, text="", style="Warn.TLabel", wraplength=620)
-        self.elevation_note.pack(anchor="w", pady=(16, 0))
+        self.elevation_note = ttk.Label(page, text="", style="Warn.TLabel", wraplength=self._px(620))
+        self.elevation_note.pack(anchor="w", pady=self._px((16, 0)))
 
     def _page_scanning(self, page: Any) -> None:
         ttk = self.ttk
         self.scan_bar = ttk.Progressbar(page, mode="indeterminate")
-        self.scan_bar.pack(fill="x", pady=(30, 14))
+        self.scan_bar.pack(fill="x", pady=self._px((30, 14)))
         self.scan_status = ttk.Label(page, text="Starting…", style="Body.TLabel")
         self.scan_status.pack(anchor="w")
         ttk.Label(
             page,
             text="Large folders take a moment. Nothing is written during this step.",
             style="Hint.TLabel",
-        ).pack(anchor="w", pady=(6, 0))
+        ).pack(anchor="w", pady=self._px((6, 0)))
 
     def _page_select(self, page: Any) -> None:
         ttk = self.ttk
@@ -1210,12 +1327,13 @@ class WinMigrateWizard:
         self.tree.tag_configure("secret", foreground=self.palette.secret)
         self.tree.tag_configure("blocked", foreground=self.palette.ink_faint)
         self.tree.bind("<Button-1>", self._on_tree_click)
+        self._bind_list_keys(self.tree, self._toggle_item)
 
         row = ttk.Frame(page, style="Page.TFrame")
-        row.pack(fill="x", pady=(10, 4))
+        row.pack(fill="x", pady=self._px((10, 4)))
         ttk.Button(row, text="Select all", command=lambda: self._set_all(True)).pack(side="left")
         ttk.Button(row, text="Select none", command=lambda: self._set_all(False)).pack(
-            side="left", padx=8
+            side="left", padx=self._px(8)
         )
         self.total_label = ttk.Label(row, text="", style="Body.TLabel")
         self.total_label.pack(side="right")
@@ -1231,14 +1349,14 @@ class WinMigrateWizard:
         """
         ttk = self.ttk
         self.credentials_intro = ttk.Label(
-            page, text="", style="Body.TLabel", justify="left", wraplength=640
+            page, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.credentials_intro.pack(anchor="w", pady=(0, 10))
+        self.credentials_intro.pack(anchor="w", pady=self._px((0, 10)))
 
         self.credentials_list = ttk.Label(
-            page, text="", style="Hint.TLabel", justify="left", wraplength=640
+            page, text="", style="Hint.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.credentials_list.pack(anchor="w", pady=(0, 12))
+        self.credentials_list.pack(anchor="w", pady=self._px((0, 12)))
 
         row = ttk.Frame(page, style="Page.TFrame")
         row.pack(fill="x")
@@ -1247,12 +1365,12 @@ class WinMigrateWizard:
         ).pack(side="left")
         ttk.Button(
             row, text="Choose the file I saved\u2026", command=self._pick_credential_backup
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left", padx=self._px((8, 0)))
 
         self.credentials_status = ttk.Label(
-            page, text="", style="Hint.TLabel", justify="left", wraplength=640
+            page, text="", style="Hint.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.credentials_status.pack(anchor="w", pady=(12, 0))
+        self.credentials_status.pack(anchor="w", pady=self._px((12, 0)))
 
     def _render_credentials(self) -> None:
         count = len(self._saved_sign_ins())
@@ -1354,17 +1472,17 @@ class WinMigrateWizard:
         """
         tk, ttk = self.tk, self.ttk
         self.passwords_intro = ttk.Label(
-            page, text="", style="Body.TLabel", justify="left", wraplength=640
+            page, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.passwords_intro.pack(anchor="w", pady=(0, 12))
+        self.passwords_intro.pack(anchor="w", pady=self._px((0, 12)))
 
         self.passwords_area = ttk.Frame(page, style="Page.TFrame")
         self.passwords_area.pack(fill="x")
 
         self.passwords_cloud = ttk.Label(
-            page, text="", style="Hint.TLabel", justify="left", wraplength=640
+            page, text="", style="Hint.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.passwords_cloud.pack(anchor="w", pady=(12, 0))
+        self.passwords_cloud.pack(anchor="w", pady=self._px((12, 0)))
 
         self.shred_after = tk.BooleanVar(value=True)
         self.shred_check = ttk.Checkbutton(
@@ -1441,7 +1559,7 @@ class WinMigrateWizard:
 
         for target in self.password_targets:
             frame = ttk.Frame(self.passwords_area, style="Page.TFrame")
-            frame.pack(fill="x", pady=(0, 14))
+            frame.pack(fill="x", pady=self._px((0, 14)))
             ttk.Label(
                 frame, text=f"{target.label} — saved on this machine", style="Body.TLabel"
             ).pack(anchor="w")
@@ -1451,7 +1569,7 @@ class WinMigrateWizard:
                 style="Hint.TLabel",
             ).pack(anchor="w")
             buttons = ttk.Frame(frame, style="Page.TFrame")
-            buttons.pack(anchor="w", pady=(6, 0))
+            buttons.pack(anchor="w", pady=self._px((6, 0)))
             key = target.key
             ttk.Button(
                 buttons,
@@ -1462,9 +1580,9 @@ class WinMigrateWizard:
                 buttons,
                 text="Choose the exported file…",
                 command=lambda k=key: self._pick_password_csv(k),
-            ).pack(side="left", padx=(8, 0))
-            status = ttk.Label(frame, text="", style="Hint.TLabel", wraplength=620)
-            status.pack(anchor="w", pady=(6, 0))
+            ).pack(side="left", padx=self._px((8, 0)))
+            status = ttk.Label(frame, text="", style="Hint.TLabel", wraplength=self._px(620))
+            status.pack(anchor="w", pady=self._px((6, 0)))
             self.password_rows[key] = frame
             self.password_status[key] = status
             added = self.data.passwords_added.get(key)
@@ -1491,8 +1609,8 @@ class WinMigrateWizard:
 
     def _refresh_shred_box(self) -> None:
         if self.data.passwords_added:
-            self.shred_check.pack(anchor="w", pady=(16, 0))
-            self.shred_hint.pack(anchor="w", padx=(theme.INDENT, 0))
+            self.shred_check.pack(anchor="w", pady=self._px((16, 0)))
+            self.shred_hint.pack(anchor="w", padx=self._px((theme.INDENT, 0)))
         else:
             self.shred_check.pack_forget()
             self.shred_hint.pack_forget()
@@ -1765,14 +1883,14 @@ class WinMigrateWizard:
         tk, ttk = self.tk, self.ttk
         ttk.Label(page, text="Save the backup as", style="Body.TLabel").pack(anchor="w")
         row = ttk.Frame(page, style="Page.TFrame")
-        row.pack(fill="x", pady=(4, 2))
+        row.pack(fill="x", pady=self._px((4, 2)))
         self.output_var = tk.StringVar(value="")
         ttk.Entry(row, textvariable=self.output_var).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="Change…", command=self._pick_output).pack(
-            side="left", padx=(8, 0)
+            side="left", padx=self._px((8, 0))
         )
-        self.output_hint = ttk.Label(page, text="", style="Hint.TLabel", wraplength=620)
-        self.output_hint.pack(anchor="w", pady=(0, 20))
+        self.output_hint = ttk.Label(page, text="", style="Hint.TLabel", wraplength=self._px(620))
+        self.output_hint.pack(anchor="w", pady=self._px((0, 20)))
         # Shown only when a file of that name is already there. A backup is the
         # one kind of file whose whole purpose is being there when something
         # else is not, so replacing one is a decision, not a default.
@@ -1793,11 +1911,11 @@ class WinMigrateWizard:
             page, text="Password for this backup", style="Body.TLabel"
         ).pack(anchor="w")
         self.passphrase = ttk.Entry(page, show="•")
-        self.passphrase.pack(fill="x", pady=(4, 10))
+        self.passphrase.pack(fill="x", pady=self._px((4, 10)))
         self.passphrase.bind("<KeyRelease>", lambda _e: self._refresh_buttons())
         ttk.Label(page, text="Type it again", style="Body.TLabel").pack(anchor="w")
         self.passphrase2 = ttk.Entry(page, show="•")
-        self.passphrase2.pack(fill="x", pady=(4, 6))
+        self.passphrase2.pack(fill="x", pady=self._px((4, 6)))
         self.passphrase2.bind("<KeyRelease>", lambda _e: self._refresh_buttons())
         self.reveal_backup_password = self._reveal_toggle(
             page, self.passphrase, self.passphrase2
@@ -1808,9 +1926,9 @@ class WinMigrateWizard:
             "recover it for you — not us, not Microsoft. Write it down somewhere "
             "that is not the machine you are replacing.",
             style="Warn.TLabel",
-            wraplength=620,
+            wraplength=self._px(620),
             justify="left",
-        ).pack(anchor="w", pady=(10, 0))
+        ).pack(anchor="w", pady=self._px((10, 0)))
 
         # The command line has --verify and the window had nothing: after an
         # hour-long backup there was no way to find out whether it opens,
@@ -1822,41 +1940,41 @@ class WinMigrateWizard:
             text="Check the backup afterwards",
             variable=self.verify_after,
             style="Wizard.TCheckbutton",
-        ).pack(anchor="w", pady=(16, 0))
+        ).pack(anchor="w", pady=self._px((16, 0)))
         ttk.Label(
             page,
             text="Reads the whole backup back and compares every file against "
             "what was recorded. It takes about as long again as writing it, and it "
             "is what earns the right to wipe this machine.",
             style="Hint.TLabel",
-            wraplength=620,
+            wraplength=self._px(620),
             justify="left",
-        ).pack(anchor="w", padx=(theme.INDENT, 0))
+        ).pack(anchor="w", padx=self._px((theme.INDENT, 0)))
 
     def _page_confirm(self, page: Any) -> None:
         self.confirm_text = self.ttk.Label(
-            page, text="", style="Body.TLabel", justify="left", wraplength=640
+            page, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.confirm_text.pack(anchor="w", pady=(6, 0))
+        self.confirm_text.pack(anchor="w", pady=self._px((6, 0)))
 
     def _page_working(self, page: Any) -> None:
         ttk = self.ttk
         self.capture_bar = ttk.Progressbar(page, mode="determinate", maximum=1000)
-        self.capture_bar.pack(fill="x", pady=(30, 14))
+        self.capture_bar.pack(fill="x", pady=self._px((30, 14)))
         self.capture_status = ttk.Label(page, text="Starting…", style="Body.TLabel")
         self.capture_status.pack(anchor="w")
-        self.capture_detail = ttk.Label(page, text="", style="Hint.TLabel", wraplength=640)
-        self.capture_detail.pack(anchor="w", pady=(6, 0))
+        self.capture_detail = ttk.Label(page, text="", style="Hint.TLabel", wraplength=self._px(640))
+        self.capture_detail.pack(anchor="w", pady=self._px((6, 0)))
 
     def _page_done(self, page: Any) -> None:
         self.done_text = self.ttk.Label(
-            page, text="", style="Body.TLabel", justify="left", wraplength=640
+            page, text="", style="Body.TLabel", justify="left", wraplength=self._px(640)
         )
-        self.done_text.pack(anchor="w", pady=(6, 0))
+        self.done_text.pack(anchor="w", pady=self._px((6, 0)))
         self.open_button = self.ttk.Button(
             page, text="Open the folder", command=self._open_output_folder
         )
-        self.open_button.pack(anchor="w", pady=(18, 0))
+        self.open_button.pack(anchor="w", pady=self._px((18, 0)))
 
     # --- navigation --------------------------------------------------------
     def _show(self, step: Step) -> None:
@@ -1916,7 +2034,7 @@ class WinMigrateWizard:
             # a step hidden for one mode and shown again for the other came
             # back sized to its words, and its highlight was half as wide as
             # every other row's.
-            label.pack(fill="x", padx=10, pady=2)
+            label.pack(fill="x", padx=self._px(10), pady=self._px(2))
 
     def _on_enter(self, step: Step) -> None:
         if step is Step.SOURCE:
@@ -2021,7 +2139,7 @@ class WinMigrateWizard:
         elif not finished and not self._cancel_shown:
             # Packed after Next and Back originally, so packing it again last
             # puts it back where it was.
-            self.cancel_button.pack(side="right", padx=(0, 8))
+            self.cancel_button.pack(side="right", padx=self._px((0, 8)))
             self._cancel_shown = True
         self.hint.configure(text=verdict.message if not verdict.ok else "")
         # Choosing the job on the first page changes what the rail says, and
@@ -2086,42 +2204,139 @@ class WinMigrateWizard:
 
     def _saved_sign_ins(self) -> list:
         """What Credential Manager holds, asked once and remembered."""
-        from .. import credentials as credentials_mod  # noqa: PLC0415
-
         if self.credential_entries is None:
-            env = self._environment(self._config())
-            entries: list = []
-            if env.is_windows:
-                entries, error = credentials_mod.list_credentials()
-                if error:
-                    log.info("could not list saved sign-ins: %s", error)
-            self.credential_entries = entries
-            log.info("saved sign-ins: %s", len(entries))
+            self._look_up_sign_ins(self._environment(self._config()))
         return self.credential_entries
 
-    def _cancel(self) -> None:
-        from tkinter import messagebox  # noqa: PLC0415
+    def _look_up_sign_ins(self, env: Environment) -> None:
+        """Ask Windows, during the scan: on the page itself it froze the window."""
+        from .. import credentials as credentials_mod  # noqa: PLC0415
 
-        from . import wizard
-
-        if self.step in wizard.TERMINAL:
-            self.root.destroy()
+        if self.credential_entries is not None:
             return
-        if self.step in (Step.WORKING, Step.RESTORING):
-            # The two jobs leave very different things half-done, and telling
-            # someone stopping a restore that their "backup" is unusable is
-            # alarming and untrue.
-            question = (
+        entries: list = []
+        if env.is_windows:
+            entries, error = credentials_mod.list_credentials()
+            if error:
+                log.info("could not list saved sign-ins: %s", error)
+        self.credential_entries = entries
+        log.info("saved sign-ins: %s", len(entries))
+
+    def _closing_question(self) -> str:
+        """What closing the window now would cost, or "" when it costs nothing.
+
+        Each of these leaves something different half-done, and telling someone
+        stopping a restore that their "backup" is unusable is alarming and
+        untrue.
+        """
+        if self.step is Step.WORKING:
+            if self._verifying:
+                return (
+                    "Close without checking the backup?\n\nThe backup itself is "
+                    "written. Only the check that it reads back correctly is left."
+                )
+            return (
+                "Stop the backup?\n\nWhat has been written so far is not a usable "
+                "backup."
+            )
+        if self.step is Step.RESTORING:
+            return (
                 "Stop the restore?\n\nThe files put back so far stay where they are. "
                 "Running the restore again finishes the rest; nothing is written twice."
-                if self.step is Step.RESTORING
-                else "Stop the backup?\n\nThe part written so far will not be a usable "
-                "backup and should be deleted."
             )
-            if messagebox.askyesno("WinMigrate", question):
-                self.root.destroy()
+        if self.step is Step.INSTALLING:
+            return "Stop installing and close?\n\n" + (
+                "What is already installed stays installed."
+                if self._can_install_programs()
+                else "The administrator window carries on by itself until you close it."
+            )
+        if self.step is Step.SOFTWARE:
+            return (
+                "Close without installing your programs?\n\nYour files are back. The "
+                "list of programs is kept in the restored folder."
+            )
+        if self.step is Step.RESTORE_DONE and self.windhawk_running:
+            return (
+                "Close now?\n\nYour Windhawk mods are still being put back, and "
+                "closing stops that."
+            )
+        if self.step in (
+            Step.SCANNING, Step.SELECT, Step.PASSWORDS, Step.CREDENTIALS,
+            Step.DESTINATION, Step.CONFIRM,
+        ):
+            return (
+                "Close WinMigrate?\n\nNothing has been backed up yet, and the scan "
+                "would have to be run again."
+            )
+        if self.step in (Step.RESTORE_SELECT, Step.RESTORE_CONFIRM):
+            return "Close WinMigrate?\n\nNothing has been put back yet."
+        return ""
+
+    def _cancel(self) -> None:
+        """Cancel, Escape, or the X: ask when there is something to lose."""
+        from tkinter import messagebox  # noqa: PLC0415
+
+        if self._closing:
+            # Asked already, and the worker is tidying up. A second press is
+            # somebody who has waited long enough.
+            if messagebox.askyesno(
+                "WinMigrate",
+                "Still stopping.\n\nClose now anyway? An unfinished file may be "
+                "left behind.",
+            ):
+                self._destroy()
             return
+        question = self._closing_question()
+        asked_on = self.step
+        if question and not messagebox.askyesno("WinMigrate", question):
+            return
+        if self.step is not asked_on:
+            # The work finished while the question was on screen, so the answer
+            # was to a question that no longer applies: show the result.
+            log.info("closing was agreed to, but the work has finished meanwhile")
+            return
+        if self.step not in (Step.WORKING, Step.RESTORING, Step.INSTALLING):
+            self._destroy()
+            return
+        log.info("stopping on request, on page %s", self.step.value)
+        self._closing = True
+        self._stop.set()
+        self._install_stop.set()
+        status = {
+            Step.WORKING: self.capture_status,
+            Step.RESTORING: self.restore_status,
+            Step.INSTALLING: self.install_status,
+        }[self.step]
+        status.configure(text="Stopping\u2026")
+        self.title_label.configure(text="Stopping")
+        self.subtitle_label.configure(
+            text="Tidying up first. The window closes by itself when that is done."
+        )
+
+    def _destroy(self) -> None:
+        self._destroyed = True
         self.root.destroy()
+
+    def _worker_progress(self, kind: str) -> Any:
+        """A progress callback that also ends the work when asked to stop.
+
+        The backup and the restore look at the stop event themselves; this
+        covers the parts that only report, such as the check afterwards.
+        """
+        def report(title: str, size: int) -> None:
+            if self._stop.is_set():
+                raise Stopped
+            self.events.put((kind, (title, size)))
+
+        return report
+
+    def _failed(self, exc: Exception) -> None:
+        """A worker ended early: because it was told to, or because it broke."""
+        if self._stop.is_set():
+            log.info("the work stopped: %s", exc or type(exc).__name__)
+            self.events.put(("stopped", None))
+        else:
+            self.events.put(("error", (str(exc), traceback.format_exc())))
 
     # --- elevation ---------------------------------------------------------
     def _update_elevation_note(self) -> None:
@@ -2224,37 +2439,39 @@ class WinMigrateWizard:
 
     # --- the list ----------------------------------------------------------
     def _render_rows(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        # What can be chosen first, and what cannot after it. The scan lists
-        # things in category order, so every known folder that is not on this
-        # machine -- Videos, Favorites, Links, Saved Games, Contacts -- sat
-        # between the folders that are and the browser profiles, and pushed the
-        # profiles below the edge of the list. A row that says "not on this
-        # machine" is worth showing, so the answer is complete; it is not worth
-        # the space above the things somebody might actually untick. A stable
-        # sort, so each group keeps the scan's order.
-        for row in sorted(self.data.rows, key=lambda r: not r.selectable):
-            if row.selectable:
-                mark = TICKED if row.item_id in self.data.selected else UNTICKED
-                # An offered row says why it is not ticked yet.
-                note = "encrypted only" if row.secret else row.reason
-                tags = ("secret",) if row.secret else ()
-            else:
-                mark, note, tags = BLOCKED, row.reason, ("blocked",)
-            self.tree.insert(
-                "",
-                "end",
-                iid=row.item_id,
-                values=(
-                    mark,
-                    row.title,
-                    row.category,
-                    humanize.bytes_(row.size_bytes) if row.size_bytes else "",
-                    f"{row.file_count:,}" if row.file_count else "",
-                    note,
-                ),
-                tags=tags,
-            )
+        def fill() -> None:
+            # What can be chosen first, and what cannot after it. The scan lists
+            # things in category order, so every known folder that is not on this
+            # machine -- Videos, Favorites, Links, Saved Games, Contacts -- sat
+            # between the folders that are and the browser profiles, and pushed the
+            # profiles below the edge of the list. A row that says "not on this
+            # machine" is worth showing, so the answer is complete; it is not worth
+            # the space above the things somebody might actually untick. A stable
+            # sort, so each group keeps the scan's order.
+            for row in sorted(self.data.rows, key=lambda r: not r.selectable):
+                if row.selectable:
+                    mark = TICKED if row.item_id in self.data.selected else UNTICKED
+                    # An offered row says why it is not ticked yet.
+                    note = "encrypted only" if row.secret else row.reason
+                    tags = ("secret",) if row.secret else ()
+                else:
+                    mark, note, tags = BLOCKED, row.reason, ("blocked",)
+                self.tree.insert(
+                    "",
+                    "end",
+                    iid=row.item_id,
+                    values=(
+                        mark,
+                        row.title,
+                        row.category,
+                        humanize.bytes_(row.size_bytes) if row.size_bytes else "",
+                        f"{row.file_count:,}" if row.file_count else "",
+                        note,
+                    ),
+                    tags=tags,
+                )
+
+        self._keep_place(self.tree, fill)
         total_bytes, total_files = selection.selected_totals(
             self.data.rows, self.data.selected
         )
@@ -2268,7 +2485,10 @@ class WinMigrateWizard:
     def _on_tree_click(self, event: Any) -> None:
         if self.tree.identify_region(event.x, event.y) != "cell":
             return
-        item_id = self.tree.identify_row(event.y)
+        self._toggle_item(self.tree.identify_row(event.y))
+
+    def _toggle_item(self, item_id: str) -> None:
+        """Tick or untick one thing to back up."""
         row = next((r for r in self.data.rows if r.item_id == item_id), None)
         if row is None or not row.selectable:
             return
@@ -2339,7 +2559,7 @@ class WinMigrateWizard:
                 "Writing over it destroys it, and nothing afterwards says what it "
                 "held. Choose another name, or tick the box to replace it."
             )
-            self.replace_check.pack(anchor="w", pady=(0, 16))
+            self.replace_check.pack(anchor="w", pady=self._px((0, 16)))
             return
         self.replace_var.set(False)
         self.replace_check.pack_forget()
@@ -2627,23 +2847,25 @@ class WinMigrateWizard:
             self.events.put(("open-failed", str(exc)))
 
     def _render_restore_rows(self) -> None:
-        self.restore_tree.delete(*self.restore_tree.get_children())
-        for row in self.data.restore_rows:
-            mark = TICKED if row.item_id in self.data.restore_selected else UNTICKED
-            self.restore_tree.insert(
-                "",
-                "end",
-                iid=row.item_id,
-                values=(
-                    mark,
-                    row.title,
-                    row.category,
-                    humanize.bytes_(row.size_bytes) if row.size_bytes else "",
-                    f"{row.file_count:,}" if row.file_count else "",
-                    "encrypted only" if row.secret else "",
-                ),
-                tags=("secret",) if row.secret else (),
-            )
+        def fill() -> None:
+            for row in self.data.restore_rows:
+                mark = TICKED if row.item_id in self.data.restore_selected else UNTICKED
+                self.restore_tree.insert(
+                    "",
+                    "end",
+                    iid=row.item_id,
+                    values=(
+                        mark,
+                        row.title,
+                        row.category,
+                        humanize.bytes_(row.size_bytes) if row.size_bytes else "",
+                        f"{row.file_count:,}" if row.file_count else "",
+                        "encrypted only" if row.secret else "",
+                    ),
+                    tags=("secret",) if row.secret else (),
+                )
+
+        self._keep_place(self.restore_tree, fill)
         total_bytes, total_files = selection.selected_totals(
             self.data.restore_rows, self.data.restore_selected
         )
@@ -2655,7 +2877,10 @@ class WinMigrateWizard:
     def _on_restore_tree_click(self, event: Any) -> None:
         if self.restore_tree.identify_region(event.x, event.y) != "cell":
             return
-        item_id = self.restore_tree.identify_row(event.y)
+        self._toggle_restore_item(self.restore_tree.identify_row(event.y))
+
+    def _toggle_restore_item(self, item_id: str) -> None:
+        """Tick or untick one thing to put back."""
         if not any(r.item_id == item_id for r in self.data.restore_rows):
             return
         if item_id in self.data.restore_selected:
@@ -2862,11 +3087,12 @@ class WinMigrateWizard:
         try:
             report = restore_mod.restore(
                 options,
-                lambda title, size: self.events.put(("restore-bytes", (title, size))),
+                self._worker_progress("restore-bytes"),
+                **stoppable(restore_mod.restore, self._stop),
             )
             self.events.put(("restored", report))
         except Exception as exc:  # noqa: BLE001 -- surfaced in the window
-            self.events.put(("error", (str(exc), traceback.format_exc())))
+            self._failed(exc)
 
     def _applied_lines(self, report: Any) -> list[str]:
         """The settings a restore put back, grouped by what happened to them."""
@@ -2964,17 +3190,19 @@ class WinMigrateWizard:
     def _render_software_rows(self) -> None:
         """Redraw the list of programs with its ticks, and the count beside it."""
         chosen = self.data.software_selected
-        self.software_tree.delete(*self.software_tree.get_children())
-        for identifier, name in self._software_packages:
-            self.software_tree.insert(
-                "", "end", iid=identifier,
-                values=(
-                    TICKED if identifier in chosen else UNTICKED,
-                    name,
-                    # Not twice, when the name is all there is.
-                    identifier if name != identifier else "",
-                ),
-            )
+        def fill() -> None:
+            for identifier, name in self._software_packages:
+                self.software_tree.insert(
+                    "", "end", iid=identifier,
+                    values=(
+                        TICKED if identifier in chosen else UNTICKED,
+                        name,
+                        # Not twice, when the name is all there is.
+                        identifier if name != identifier else "",
+                    ),
+                )
+
+        self._keep_place(self.software_tree, fill)
         total = len(self._software_packages)
         self.software_all.set(bool(total) and len(chosen) == total)
         self.software_count.configure(
@@ -3113,13 +3341,6 @@ class WinMigrateWizard:
         helper = reinstall_mod.helper_command(
             import_file, results_file, directory / "install.log", only=only
         )
-        if helper is None:
-            log.warning("no console build beside this program; cannot install elevated")
-            return reinstall_mod.InstallRun(
-                total,
-                error=f"{reinstall_mod.CONSOLE_BUILD} is missing from the WinMigrate "
-                "folder, and it is what installs the programs",
-            )
         self.events.put(
             ("install-line", "Asking Windows for permission to install\u2026")
         )
@@ -3553,16 +3774,16 @@ class WinMigrateWizard:
                 text=f"Or let Windows set {'it' if count == 1 else f'all {count}'} "
                 "for me at the next sign-in…"
             )
-            self.defaults_take_over_button.pack(anchor="w", pady=(6, 0))
+            self.defaults_take_over_button.pack(anchor="w", pady=self._px((6, 0)))
         else:
             self.defaults_take_over_button.pack_forget()
-        self.defaults_frame.pack(anchor="w", fill="x", pady=(0, 10), before=self.followup_holder)
+        self.defaults_frame.pack(anchor="w", fill="x", pady=self._px((0, 10)), before=self.followup_holder)
 
     def _add_default_app_button(self, text: str, link: str) -> None:
         button = self.ttk.Button(
             self.defaults_frame, text=text, command=lambda: self._open_default_apps(link)
         )
-        button.pack(anchor="w", pady=(0, 4))
+        button.pack(anchor="w", pady=self._px((0, 4)))
         self.default_app_buttons.append(button)
 
     def _take_over_defaults(self) -> None:
@@ -3679,13 +3900,13 @@ class WinMigrateWizard:
 
         if getattr(report, "artifacts", None) is not None:
             self.reinstall_button.pack(
-                anchor="w", pady=(0, 10), before=self.followup_holder
+                anchor="w", pady=self._px((0, 10)), before=self.followup_holder
             )
         else:
             self.reinstall_button.pack_forget()
         if getattr(getattr(report, "artifacts", None), "company_apps", None):
             self.company_apps_button.pack(
-                anchor="w", pady=(0, 10), before=self.followup_holder
+                anchor="w", pady=self._px((0, 10)), before=self.followup_holder
             )
         else:
             self.company_apps_button.pack_forget()
@@ -3693,7 +3914,7 @@ class WinMigrateWizard:
         if again:
             self.install_again_button.configure(text=again)
             self.install_again_button.pack(
-                anchor="w", pady=(0, 10), before=self.followup_holder
+                anchor="w", pady=self._px((0, 10)), before=self.followup_holder
             )
         else:
             self.install_again_button.pack_forget()
@@ -3783,6 +4004,7 @@ class WinMigrateWizard:
         try:
             env = self._environment(config)
             result = run_scan(config, env, progress=lambda text: self.events.put(("status", text)))
+            self._look_up_sign_ins(env)
             self.events.put(("scanned", result))
         except Exception as exc:  # noqa: BLE001 -- surfaced in the window
             self.events.put(("error", (str(exc), traceback.format_exc())))
@@ -3834,10 +4056,11 @@ class WinMigrateWizard:
                 options,
                 config,
                 env,
-                lambda title, size: self.events.put(("bytes", (title, size))),
+                self._worker_progress("bytes"),
+                **stoppable(capture_mod.capture, self._stop),
             )
         except Exception as exc:  # noqa: BLE001 -- surfaced in the window
-            self.events.put(("error", (str(exc), traceback.format_exc())))
+            self._failed(exc)
             return
 
         if verify_after:
@@ -3847,7 +4070,9 @@ class WinMigrateWizard:
             # written, which is what a shared try block did.
             from .. import verify as verify_mod  # noqa: PLC0415
 
+            self._verifying = True
             self.events.put(("verifying", str(report.bundle_path)))
+            checking = self._worker_progress("checking")
             try:
                 # Its own event rather than an attribute on the capture report,
                 # which is a slotted dataclass and rightly refuses to grow one.
@@ -3857,13 +4082,18 @@ class WinMigrateWizard:
                         verify_mod.verify(
                             report.bundle_path,
                             options.passphrase,
-                            lambda name, _size: self.events.put(("checking", name)),
+                            checking,
                         ),
                     )
                 )
+            except Stopped:
+                self.events.put(("stopped", None))
+                return
             except Exception as exc:  # noqa: BLE001 -- reported on the last page
                 log.error("the check could not be completed", exc_info=True)
                 self.events.put(("check-failed", str(exc)))
+            finally:
+                self._verifying = False
         self.events.put(("captured", report))
 
     def _recovery_step(self) -> Step:
@@ -3897,11 +4127,29 @@ class WinMigrateWizard:
                     log.exception("handling %r failed", kind)
         except queue.Empty:
             pass
-        self.root.after(80, self._drain_events)
+        if not getattr(self, "_destroyed", False):
+            self.root.after(80, self._drain_events)
 
     def _handle(self, kind: str, payload: Any) -> None:
         from tkinter import messagebox  # noqa: PLC0415
 
+        if kind == "stopped":
+            self._destroy()
+            return
+        if self._closing and kind in {"error", "installed", "install-failed"}:
+            # The worker is done, one way or another, and the window is only
+            # still here for it.
+            if kind == "error":
+                log.error("%s", payload[1])
+            self._destroy()
+            return
+        if self._closing and kind in {"captured", "restored"}:
+            # It finished before it noticed. That is a result, not a wreck.
+            log.info("the work finished before it could be stopped")
+            self._closing = False
+            self._stop.clear()
+        if self._closing and kind in {"bytes", "restore-bytes"}:
+            return
         if kind == "windhawk-done":
             from .. import apply as apply_mod  # noqa: PLC0415
 
@@ -4035,7 +4283,7 @@ class WinMigrateWizard:
                 text="Reading it back and comparing every file against what was recorded."
             )
         elif kind == "checking":
-            self.capture_detail.configure(text=f"Checking {Path(str(payload)).name}")
+            self.capture_detail.configure(text=f"Checking {Path(str(payload[0])).name}")
         elif kind == "check-failed":
             self.verify_failure = str(payload)
         elif kind == "checked":
