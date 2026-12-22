@@ -220,7 +220,8 @@ def _add_capture_arguments(parser: argparse.ArgumentParser) -> None:
         "--no-vss",
         dest="use_vss",
         action="store_false",
-        help="do not create a shadow copy; files held open by programs may be unreadable",
+        help="do not create a shadow copy; files held open by programs may be unreadable "
+        "(using one can cost an old Windows restore point)",
     )
     parser.add_argument(
         "--overwrite",

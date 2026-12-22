@@ -90,6 +90,12 @@ Run capture from an **elevated** prompt to allow a Volume Shadow Copy, which
 lets files held open by running programs be captured cleanly. Without it those
 files are reported as failures rather than silently missed.
 
+Windows keeps shadow copies and restore points in one place, and now and then
+removes the oldest one there when a newer shadow copy is deleted, as the backup
+does with its own when it is done. So a backup can cost you an old restore
+point. If you need to keep yours, use `--no-vss`, or untick "Copy files that
+programs are using" in the window, and close your programs first.
+
 Useful flags:
 
 | Flag | Effect |

@@ -11,6 +11,14 @@ Creating a snapshot requires administrator rights. When that is not available
 directly and reports every file it could not open, rather than pretending the
 capture was complete.
 
+Removing a snapshot can cost an older one. Seen once on a real PC, seconds after
+one of ours was made and while it was being removed: volsnap event 95, "the
+oldest shadow copy was deleted to allow shadow copies created afterward and
+marked for delete to be deleted". It never happened in 16 tries on a build
+machine, half of them with non-persistent snapshots, so nothing shows that kind
+would avoid it, and users of other backup programs report the same event. The
+window and the README say so instead.
+
 The path translation is pure and unit-tested. The snapshot lifecycle shells out
 to PowerShell's WMI interface and can only be exercised on real Windows.
 """
