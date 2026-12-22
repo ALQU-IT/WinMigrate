@@ -72,12 +72,13 @@ def sweep() -> int:
     if not pathutil.is_windows():
         return 0
     removed = 0
+    temp = Path(tempfile.gettempdir())
     try:
-        entries = list(os.scandir(tempfile.gettempdir()))
+        entries = list(os.scandir(temp))
     except OSError:
         return 0
     for entry in entries:
-        path = Path(entry.path)
+        path = temp / entry.name
         try:
             if (
                 not _OURS.match(entry.name)
