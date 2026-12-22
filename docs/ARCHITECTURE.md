@@ -113,6 +113,11 @@ winmigrate/
     shell.py         the taskbar, desktop icon positions and the Start menu
     startup.py       the Startup folder, the per-user Run key, and the on/off switches
     appdata.py       the named AppData locations (mail, templates, Quick Access)
+    appdiscovery.py  every other program's AppData folder, matched to the
+                     installed programs; unmatched or large ones are offered
+                     unticked (skip reason "optional")
+    appregistry.py   each vendor key under HKCU\Software as a typed JSON file,
+                     written back by apply.apply_app_registry after the files
     associations.py  which program opens which file, and the default browser
                      (recorded, never set: defaults.py compares on the new PC
                      and opens each program's page in Default apps; on

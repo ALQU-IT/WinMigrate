@@ -13,6 +13,7 @@ Matching is case-insensitive, because the filesystem being scanned is.
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import json
 import os
@@ -209,6 +210,12 @@ class ScanConfig:
     #: did not travel at all.
     include_notepad: bool = True
 
+    #: Take every program-data folder and registry key the scan found, not just
+    #: the ones it is sure about. Without it, a folder that matches no
+    #: installed program, or that is unusually large, is offered unticked
+    #: (skip reason ``optional``) rather than captured.
+    all_app_settings: bool = False
+
     #: Walk excluded/synced subtrees to report how many bytes they came to.
     #: Honest numbers cost one extra stat pass; ``--fast`` turns it off.
     measure_skipped: bool = True
@@ -254,10 +261,37 @@ class ScanConfig:
                 return True
         return False
 
+    def with_excludes(self, patterns: tuple[str, ...] | list[str]) -> "ScanConfig":
+        """A copy that also leaves out ``patterns``, for one item's own walk.
+
+        An item that knows more about its folder than the global rules do -- a
+        program's data folder, where ``Logs`` and ``Local Storage`` are noise
+        or sign-in tokens rather than somebody's files -- excludes them for its
+        own tree without touching anybody else's Documents.
+        """
+        if not patterns:
+            return self
+        copy = dataclasses.replace(self, _exclude_cache=None)
+        copy.extra_excludes = tuple(self.extra_excludes) + tuple(patterns)
+        return copy
+
     def is_regenerable(self, name: str) -> bool:
         """True when a directory name is regenerable build/dependency output."""
         lowered = name.lower()
         return any(fnmatch.fnmatchcase(lowered, pattern.lower()) for pattern in EXCLUDE_REGENERABLE)
+
+
+def config_for_item(config: ScanConfig, item: Any) -> ScanConfig:
+    """The rules one item's tree is walked by: the global ones plus its own.
+
+    An item names extra exclusions in ``record["exclude"]``. The preview and
+    the capture both come through here, so what one counts the other takes.
+    """
+    record = getattr(item, "record", None)
+    patterns = record.get("exclude") if isinstance(record, dict) else None
+    if not isinstance(patterns, list):
+        return config
+    return config.with_excludes([str(p) for p in patterns if isinstance(p, str) and p])
 
 
 def load_config_file(path: os.PathLike[str] | str) -> dict[str, Any]:
@@ -291,6 +325,7 @@ def config_from_dict(data: dict[str, Any], base: ScanConfig | None = None) -> Sc
         "include_software",
         "include_wifi",
         "include_notepad",
+        "all_app_settings",
         "exclude_presets",  # resolved by the CLI into exclusion patterns
     }
     unknown = set(data) - known

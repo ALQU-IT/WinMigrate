@@ -76,6 +76,7 @@ Useful flags:
 | `--no-skip-synced` | Capture cloud-synced folders too, instead of relying on signing in |
 | `--files-only` | Plan a migration with no credential material at all |
 | `--fast` | Do not measure the size of what is being skipped |
+| `--all-app-settings` | Also take the program settings the scan only offers (see [Program settings](#program-settings)) |
 | `--exclude PATTERN` / `--include PATTERN` | Adjust the exclusion rules (repeatable) |
 | `--exclude-preset NAME` | Apply a named preset, e.g. `device-backups`, `vm-images` (see `winmigrate presets`) |
 | `--overwrite` | Replace a backup already at the output path (refused by default) |
@@ -110,6 +111,46 @@ profile it inspects, and cannot trigger a cloud download.
   junk, online-only placeholders, unreadable;
 * which cloud-sync folders were found, and which account owns each;
 * what you will still have to do yourself once the restore is done.
+
+### Program settings
+
+Programs keep their preferences in three kinds of place, and the backup looks
+in all three:
+
+1. **Supported programs.** A list of programs whose settings WinMigrate knows
+   exactly: which folder is settings and which is cache, and which file holds
+   a sign-in that must stay behind
+   ([`scan/appdata.py`](winmigrate/scan/appdata.py)). Today that is
+   Thunderbird, Office templates and dictionaries, Quick Access, VPN
+   connections, Sticky Notes, VLC, OBS, qBittorrent, KeePass, Audacity,
+   Bambu Studio, Logitech G HUB, Roblox Studio plugins, FileZilla; Adobe
+   Photoshop, Illustrator, Lightroom Classic and Camera Raw presets, After
+   Effects, InDesign and Bridge; VS Code, Windows Terminal, Stream Deck,
+   Discord, Battle.net and Minecraft (worlds, options, packs, screenshots);
+   plus Notepad++, browser profiles and Windhawk through their own parts of
+   the plan. Adding a line to that table is the way to make a program come
+   across perfectly.
+2. **Every other program's folder under AppData.** Each folder in
+   `AppData\Roaming`, `Local` and `LocalLow` (where Unity games keep theirs)
+   that nothing else carries is matched against the installed programs by name
+   or publisher, and walked without its logs, caches, crash dumps and the web
+   storage Electron apps keep sign-in tokens in. One that belongs to an
+   installed program and is under 200 MB is ticked; one that matches nothing
+   (usually left over from a removed program) or is larger is listed
+   unticked for you to choose. A folder holding something that looks like a
+   key or a token travels encrypted-only.
+3. **Registry settings.** Each vendor key under `HKCU\Software` (7-Zip,
+   FL Studio, PuTTY, every Unity game's options) is read with its value types
+   and written back on the new PC after the files. Values named like a
+   password, token, licence, serial or registration are left out, and Windows',
+   drivers' and browsers' keys are never touched. The same ticked/offered rule
+   applies.
+
+Already covered elsewhere: `Saved Games` and `Documents` (with `My Games`,
+Premiere Pro's and Media Encoder's presets) travel as your files, and Steam,
+Epic, Xbox and Battle.net keep cloud saves. What no backup can carry: licence
+activation and sign-ins, settings Windows encrypts to the old machine, and
+games that save inside their install folder.
 
 ### Checking a backup
 
