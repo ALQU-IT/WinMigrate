@@ -320,8 +320,11 @@ def _other_fixed_drive(work: Path) -> Path | None:
 
 def _shadow_copies() -> set[str]:
     done = subprocess.run(
+        # Only the kind WinMigrate makes. Windows takes restore points whenever a
+        # program is being installed, and one of those is not a leftover.
         ["powershell.exe", "-NoProfile", "-Command",
-         "Get-CimInstance Win32_ShadowCopy | ForEach-Object { $_.ID }"],
+         "Get-CimInstance Win32_ShadowCopy | Where-Object { $_.ClientAccessible } |"
+         " ForEach-Object { $_.ID }"],
         capture_output=True, timeout=120, check=True, stdin=subprocess.DEVNULL,
     )
     return set(done.stdout.decode("ascii", errors="replace").split())
