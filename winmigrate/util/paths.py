@@ -167,3 +167,29 @@ def ensure_directory(path: Path) -> Path:
     """Create ``path`` (and parents) if needed and return it."""
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def translate(value, old: os.PathLike[str] | str, new: os.PathLike[str] | str):
+    r"""``value`` with every path under ``old`` moved under ``new``.
+
+    Strings, and strings inside lists and the values of dicts. Case is ignored,
+    as Windows does, and either slash is accepted. Only whole folder names
+    match: moving ``C:\Users\al`` leaves ``C:\Users\alessio`` alone.
+    """
+    source = strip_extended(old).rstrip("/\\")
+    if not source:
+        return value
+    parts = [re.escape(part) for part in re.split(r"[/\\]", source)]
+    pattern = re.compile(r"[/\\]".join(parts) + r"""(?=$|[/\\"';])""", re.IGNORECASE)
+    target = strip_extended(new)
+
+    def convert(item):
+        if isinstance(item, str):
+            return pattern.sub(lambda _match: target, item)
+        if isinstance(item, list):
+            return [convert(entry) for entry in item]
+        if isinstance(item, dict):
+            return {key: convert(entry) for key, entry in item.items()}
+        return item
+
+    return convert(value)

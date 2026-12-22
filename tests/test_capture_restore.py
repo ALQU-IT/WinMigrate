@@ -449,7 +449,7 @@ def test_a_file_of_the_same_size_is_not_assumed_to_be_the_same_file(captured, tm
     assert target.read_bytes() == b"X" * len(original)
     # Not a mismatch: the bundle is fine, this file is simply not from it.
     assert kept.digest_mismatches == []
-    assert any("notes.txt" in note.message for note in kept.notes)
+    assert any("notes.txt" in note.detail for note in kept.notes)
 
     replaced = restore_mod.restore(
         RestoreOptions(
@@ -1128,7 +1128,8 @@ def test_restoring_everything_does_not_decrypt_the_bundle_twice(
     original = restore_mod.read_manifest
     monkeypatch.setattr(
         restore_mod, "read_manifest",
-        lambda path, phrase: reads.append("pre-read") or original(path, phrase),
+        lambda path, phrase, **options: reads.append("pre-read")
+        or original(path, phrase, **options),
     )
 
     every_id = tuple(item.id for item in scan.items)
@@ -1177,7 +1178,8 @@ def test_restoring_one_secret_item_still_reads_the_manifest_for_it(
     original = restore_mod.read_manifest
     monkeypatch.setattr(
         restore_mod, "read_manifest",
-        lambda path, phrase: reads.append("pre-read") or original(path, phrase),
+        lambda path, phrase, **options: reads.append("pre-read")
+        or original(path, phrase, **options),
     )
 
     restore_mod.restore(

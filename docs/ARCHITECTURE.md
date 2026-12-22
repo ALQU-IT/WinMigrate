@@ -73,6 +73,8 @@ winmigrate/
   bundle.py          the .dat container: framing, gzip, streamed tar membership
   capture.py         plan → bundle, with space pre-check, hashing and VSS
   restore.py         verify → decrypt → write → report
+  relocate.py        where the old machine's folders and paths are on this one
+  salvage.py         reading past the damaged part of a backup
   vss.py             Volume Shadow Copy lifecycle and path translation
   winlaunch.py       starting a program as the signed-in user, not as admin
   passwords.py       the browser password handoff (browser exports, we encrypt)
@@ -81,6 +83,7 @@ winmigrate/
   presets.py         named exclusion presets (device backups, VM images, ...)
   odt.py             Office Deployment Tool configuration generation
   reinstall.py       the reinstall artifacts, and running winget/Office setup
+  afterinstall.py    what a restore asks again once the programs are there
   report.py          rich rendering of the preview, capture and restore reports
   errors.py          exception hierarchy
   unpacked.py        the folder a one-file build unpacks into: old ones, safety
@@ -417,6 +420,13 @@ Restore resumes: files already present and matching are skipped, so an
 interrupted run picks up where it left off, and each file is written to a
 temporary name and renamed, so a half-written file is never mistaken for a
 finished one.
+
+**A damaged backup can be read in part.** The ordinary reader stops at the first
+chunk that fails its tag. With `--salvage` (or a yes in the window) `salvage.py`
+skips that chunk and carries on at the next tar header; in a compressed backup
+it needs one of the full-flush marks the writer leaves every few megabytes, so
+one made before those existed is lost from the damage onwards. No byte that
+failed its tag is ever written: a file with one in it is left out and listed.
 
 **Capture cannot be resumed.** The bundle is one authenticated stream, so an
 interrupted capture leaves no usable prefix. The partial file is deleted rather

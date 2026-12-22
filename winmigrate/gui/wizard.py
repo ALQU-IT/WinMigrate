@@ -266,6 +266,9 @@ class WizardData:
     bundle_open: bool = False
     restore_rows: list = field(default_factory=list)
     restore_selected: set[str] = field(default_factory=set)
+    #: Does the backup hold settings as well? Then a restore of no files at all
+    #: is still a restore: of those.
+    restore_settings: bool = False
     destination: str = ""
     dry_run: bool = False
     overwrite: bool = False
@@ -356,7 +359,7 @@ def check(step: Step, data: WizardData) -> Check:
         return Check(True)
 
     if step is Step.RESTORE_SELECT:
-        if not data.restore_selected:
+        if not data.restore_selected and not data.restore_settings:
             return Check(False, "Nothing is selected, so there is nothing to put back.")
         return Check(True)
 
