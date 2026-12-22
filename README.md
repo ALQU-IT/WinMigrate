@@ -396,6 +396,22 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full boundary and the
 principles the code enforces, and [docs/manifest-schema.md](docs/manifest-schema.md)
 for the bundle and manifest format.
 
+## Code signing policy
+
+The downloads are not signed yet. WinMigrate intends to apply for free code
+signing by [SignPath.io](https://about.signpath.io/) with a certificate from the
+[SignPath Foundation](https://signpath.org/), under these rules:
+
+* Only `WinMigrate.exe` and `winmigrate-cli.exe` are signed, and only when GitHub
+  Actions built them from this repository
+  ([build-exe.yml](.github/workflows/build-exe.yml)).
+* Every signature is approved by hand.
+* Committer, reviewer and approver: [ALQU-IT](https://github.com/ALQU-IT).
+
+**Privacy.** WinMigrate sends no data to its authors and has no telemetry. A
+backup is a file on a disk you choose. Installing programs, or checking whether
+one is available, runs Microsoft's `winget`, which contacts its own sources.
+
 ## Development
 
 The test suite runs on any OS: the Windows layer sits behind one
