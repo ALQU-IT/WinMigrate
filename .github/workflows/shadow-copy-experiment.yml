@@ -1,0 +1,46 @@
+name: Shadow copy experiment
+on:
+  push:
+    branches: [claude/project-thread-hm93xc]
+permissions:
+  contents: read
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        method: [wmi, volatile]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $start = Get-Date
+          vssadmin resize shadowstorage /for=C: /on=C: /maxsize=20GB
+          function Ids { (Get-WmiObject Win32_ShadowCopy | Sort-Object InstallDate | ForEach-Object { $_.DeviceObject.Split('\')[-1] }) -join ' ' }
+          function Events { Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='volsnap'; StartTime=$start} -ErrorAction SilentlyContinue | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) id=$($_.Id) $($_.Message)" } }
+          function Make { $r = (Get-WmiObject -List Win32_ShadowCopy).Create('C:\', 'ClientAccessible'); "create: $($r.ReturnValue)" | Out-Host; $r.ShadowID }
+          New-Item -ItemType Directory C:\churn | Out-Null
+          function Churn($mb) { $b = New-Object byte[] (1MB); $rng = New-Object Random; $f = [IO.File]::Open('C:\churn\x.bin','OpenOrCreate'); for ($i=0; $i -lt $mb; $i++) { $rng.NextBytes($b); $f.Write($b,0,$b.Length) }; $f.Flush($true); $f.Close() }
+          Churn 400
+          $old = @(); foreach ($n in 1..2) { $old += Make; Churn 400 }
+          "older copies: $(Ids)"
+          foreach ($round in 1..8) {
+            $mb = @(0, 50, 400, 800)[($round - 1) % 4]
+            if ('${{ matrix.method }}' -eq 'wmi') {
+              $id = Make
+              if ($mb) { Churn $mb } else { Start-Sleep 3 }
+              (Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $id }).Delete()
+            } else {
+              Set-Content C:\churn\c.cmd "@powershell -NoProfile -Command `"`$b=New-Object byte[] (1MB); `$r=New-Object Random; `$f=[IO.File]::Open('C:\churn\x.bin','OpenOrCreate'); for(`$i=0;`$i -lt $mb;`$i++){`$r.NextBytes(`$b);`$f.Write(`$b,0,`$b.Length)}; `$f.Close(); (Get-WmiObject Win32_ShadowCopy).Count`""
+              Set-Content C:\churn\d.txt "set context volatile nowriters`r`nadd volume c:`r`ncreate`r`nexec C:\churn\c.cmd`r`nexit"
+              diskshadow /s C:\churn\d.txt | Select-Object -Last 12
+            }
+            Start-Sleep 12
+            "round $round ($mb MB): $(Ids)"
+          }
+          Start-Sleep 60
+          "at the end: $(Ids)"
+          "--- events"
+          Events
