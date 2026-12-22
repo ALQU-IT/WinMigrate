@@ -7,6 +7,7 @@ exercised against a fixture profile tree in tests.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path, PurePath, PureWindowsPath
 
@@ -131,11 +132,20 @@ def expand(text: str, environ: dict[str, str] | None = None) -> str:
     """Expand ``%VAR%`` (and ``$VAR``) using ``environ`` or the process env."""
     if environ is None:
         return os.path.expandvars(text)
+    # Windows does not care about the case of a variable's name, and the
+    # registry is full of %LocalAppData% beside %LOCALAPPDATA%.
+    values = {name.lower(): value for name, value in environ.items()}
+
+    def value_of(match: re.Match[str]) -> str:
+        return values.get(match.group(1).lower(), match.group(0))
+
     result = text
-    for name, value in environ.items():
-        result = result.replace(f"%{name}%", value)
-        result = result.replace(f"%{name.upper()}%", value)
-        result = result.replace(f"%{name.lower()}%", value)
+    # A value can name another variable. Bounded, because one can name itself.
+    for _ in range(4):
+        expanded = re.sub(r"%([^%]+)%", value_of, result)
+        if expanded == result:
+            break
+        result = expanded
     return result
 
 

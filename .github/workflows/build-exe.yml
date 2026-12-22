@@ -4,16 +4,24 @@ name: Build the Windows executable
 # it on a machine that has no Python. That means a real .exe, built on Windows,
 # with the same tests behind it as everything else -- so the build runs the
 # suite first and refuses to package a version that does not pass.
-
+#
+# Branches are built through their pull request. Building every push as well ran
+# the whole thing twice for each commit on one. To build a branch that has no
+# pull request, start the workflow by hand.
 on:
   push:
-    branches: ["**"]
+    branches: [main, beta]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer commit on a pull request makes the older run's answer worthless.
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -24,7 +32,7 @@ jobs:
       matrix:
         # Windows is where it runs; Linux is where most of the development
         # happens. Several bugs in this project only appeared on one of them,
-        # so both are checked on every push.
+        # so both are checked every time.
         os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
@@ -59,7 +67,8 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pyinstaller
+          python -m pip install -r requirements-build.txt
+          python -m pip install --no-deps -e .
 
       - name: Read the version
         id: version
@@ -91,7 +100,7 @@ jobs:
       # an unsigned download is the only thing distinguishing it from an
       # anonymous file.
       - name: Draw the icon and write the version stamp
-        run: python build_assets.py
+        run: python build_assets.py --build ${{ github.run_number }}
 
       - name: Build the window
         run: >
@@ -114,7 +123,7 @@ jobs:
           pyinstaller --noconfirm --clean --onefile --console
           --name winmigrate-cli
           --icon winmigrate.ico
-          --version-file version_info.txt
+          --version-file version_info_cli.txt
           --collect-submodules winmigrate
           cli_entry.py
 
@@ -180,7 +189,8 @@ jobs:
           ==========
 
           WinMigrate.exe        the window. Start here.
-          winmigrate-cli.exe    the same thing on the command line.
+          winmigrate-cli.exe    the same thing on the command line. Optional:
+                                the window does not need it.
 
           Each is a single self-contained file. Copy either one anywhere and it
           will run; nothing needs to sit beside it.
@@ -198,8 +208,8 @@ jobs:
           "@ | Set-Content -Encoding UTF8 "$staging\READ ME FIRST.txt"
 
           Get-FileHash "$staging\WinMigrate.exe", "$staging\winmigrate-cli.exe" -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } |
-            Set-Content "$staging\SHA256SUMS.txt"
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)`n" } |
+            Set-Content -NoNewline -Encoding ascii "$staging\SHA256SUMS.txt"
 
           Get-ChildItem $staging | Select-Object Name, @{n="MB";e={[math]::Round($_.Length/1MB,1)}} | Format-Table
 
@@ -246,6 +256,14 @@ jobs:
           # is something a user can copy without, and then it is broken.
           if (Test-Path ".\staging\_internal") { throw "_internal is present; this build is not self-contained" }
 
+      # The program itself, not a stand-in for it. Everything above can pass
+      # while WinMigrate.exe dies on its first line, because a windowed build
+      # that fails shows a message box to a runner nobody is looking at.
+      - name: Start the window, and close it again
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./tools/check_window.ps1 -Folder .\staging
+
       - uses: actions/upload-artifact@v7
         with:
           name: WinMigrate-${{ steps.version.outputs.version }}-windows
@@ -284,6 +302,10 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             tag="${GITHUB_REF#refs/tags/}"
+            if [[ "$tag" != "v$VERSION" ]]; then
+              echo "::error::tag $tag does not match version $VERSION in winmigrate/__init__.py"
+              exit 1
+            fi
             title="WinMigrate $tag"
           else
             tag="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
@@ -303,6 +325,7 @@ jobs:
           # Two self-contained executables, attached as themselves. No archive:
           # a zip is one more thing for someone to run the program from inside.
           cp package/WinMigrate.exe package/winmigrate-cli.exe package/SHA256SUMS.txt .
+          sha256sum --check SHA256SUMS.txt
           ls -lh WinMigrate.exe winmigrate-cli.exe
       - uses: softprops/action-gh-release@v3
         with:
@@ -321,7 +344,7 @@ jobs:
             - `WinMigrate.exe` — the window. One self-contained file; copy it
               anywhere and run it.
             - `winmigrate-cli.exe` — the same thing on the command line, for
-              scripted runs.
+              scripted runs. Optional: the window does not need it.
 
             Check `SHA256SUMS.txt` against your download before running either.
 

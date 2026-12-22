@@ -11,7 +11,7 @@ from winmigrate.util import process
     ("raw", "expected"),
     [
         ("Name  Id\n7-Zip".encode("utf-16"), "Name  Id\n7-Zip"),
-        ("Grüße".encode("cp1252"), "Grüße"),
+        ("Grüße".encode(process.DECODINGS[1]), "Grüße"),
         ("Grüße".encode("utf-8"), "Grüße"),
         ("plain".encode("utf-8-sig"), "plain"),
         (b"", ""),

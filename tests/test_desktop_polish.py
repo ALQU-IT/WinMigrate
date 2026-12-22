@@ -202,10 +202,23 @@ def test_the_version_stamp_is_built_from_the_version_in_the_package():
     assert build_assets.version_tuple("0.1.0rc2") == (0, 1, 0, 0)
     assert build_assets.version_tuple("nonsense") == (0, 0, 0, 0)
 
-    text = build_assets.version_info("2.5.1")
+    text = build_assets.version_info("2.5.1", build="")
     assert "filevers=(2, 5, 1, 0)" in text
     assert "'WinMigrate'" in text and "'ALQU-IT'" in text
     assert "StringStruct('FileVersion', '2.5.1')" in text
+
+    built = build_assets.version_info("2.5.1", build="118", filename="winmigrate-cli.exe")
+    assert "filevers=(2, 5, 1, 118)" in built
+    assert "StringStruct('FileVersion', '2.5.1 (build 118)')" in built
+    assert "StringStruct('OriginalFilename', 'winmigrate-cli.exe')" in built
+
+
+def test_every_part_that_goes_into_the_download_has_a_fixed_version():
+    lines = Path("requirements-build.txt").read_text(encoding="utf-8").splitlines()
+    parts = [line for line in lines if line and not line.startswith("#")]
+    assert parts and all("==" in part for part in parts)
+    workflow = Path(".github/workflows/build-exe.yml").read_text(encoding="utf-8")
+    assert "-r requirements-build.txt" in workflow
 
 
 def test_the_build_asks_for_the_icon_and_the_stamp():
@@ -215,4 +228,5 @@ def test_the_build_asks_for_the_icon_and_the_stamp():
 
     assert "python build_assets.py" in workflow
     assert workflow.count("--icon winmigrate.ico") == 2
-    assert workflow.count("--version-file version_info.txt") == 2
+    assert "--version-file version_info.txt" in workflow
+    assert "--version-file version_info_cli.txt" in workflow

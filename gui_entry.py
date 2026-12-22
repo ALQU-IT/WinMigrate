@@ -82,6 +82,39 @@ def _window_arguments(argv: list[str]):
     }, ""
 
 
+def is_helper_command(argv: list[str]) -> bool:
+    """Is this the window's own request to install programs, elevated?
+
+    ``--results`` is the mark of it: the option is hidden, and only
+    :func:`winmigrate.reinstall.helper_command` writes it.
+    """
+    return bool(argv) and argv[0] == "reinstall" and "--results" in argv
+
+
+def run_as_helper(argv: list[str]) -> int:
+    """Install programs in a console window, as winmigrate-cli.exe would.
+
+    WinMigrate.exe is offered as one file that needs nothing beside it, and
+    installing programs without administrator rights broke that promise: it
+    needed the console build. This executable holds the same code and lacks
+    only a console to show it in, so it asks Windows for one.
+    """
+    import sys  # noqa: PLC0415
+
+    if sys.platform == "win32":  # pragma: no cover -- needs a console
+        import ctypes  # noqa: PLC0415
+
+        ctypes.windll.kernel32.AllocConsole()
+        ctypes.windll.kernel32.SetConsoleTitleW("WinMigrate - installing programs")
+        # A windowed build starts with no streams at all.
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")  # noqa: SIM115
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")  # noqa: SIM115
+        sys.stdin = open("CONIN$", encoding="utf-8", errors="replace")  # noqa: SIM115
+    from winmigrate.cli import main as command_line  # noqa: PLC0415
+
+    return command_line(argv)
+
+
 def main(argv: list[str] | None = None, opener=None) -> int:
     """Open the window for these arguments, or explain why it will not.
 
@@ -94,6 +127,8 @@ def main(argv: list[str] | None = None, opener=None) -> int:
 
     if argv is None:
         argv = sys.argv[1:]
+    if is_helper_command(argv):
+        return run_as_helper(argv)
     if opener is None:  # pragma: no cover -- the live path
         from winmigrate.gui import run as opener  # noqa: PLC0415
 
@@ -107,6 +142,9 @@ def main(argv: list[str] | None = None, opener=None) -> int:
 if __name__ == "__main__":
     freeze_support()
     try:
+        from winmigrate.util.process import use_system_dll_path
+
+        use_system_dll_path()
         raise SystemExit(main())
     except SystemExit:
         raise
@@ -115,9 +153,8 @@ if __name__ == "__main__":
 
         _report(
             "WinMigrate could not start.\n\n"
-            "If you are running this from inside a .zip, extract the whole folder "
-            "somewhere first and run WinMigrate.exe from there — the program needs "
-            "the files next to it.\n\n"
+            "If this keeps happening, copy WinMigrate.exe to this computer's own "
+            "disk, check that the disk is not full, and start it from there.\n\n"
             f"{type(exc).__name__}: {exc}\n\n{traceback.format_exc()}"
         )
         raise SystemExit(1) from exc

@@ -12,12 +12,14 @@ something anonymous.
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-from winmigrate import __version__  # noqa: E402
+from winmigrate import __build__, __version__  # noqa: E402
 from winmigrate.gui.icon import ico_bytes  # noqa: E402
 
 COMPANY = "ALQU-IT"
@@ -42,9 +44,18 @@ def version_tuple(version: str) -> tuple[int, int, int, int]:
     return tuple(parts[:4])  # type: ignore[return-value]
 
 
-def version_info(version: str = __version__) -> str:
-    """The VSVersionInfo literal PyInstaller's --version-file expects."""
+def version_info(
+    version: str = __version__, build: str = __build__, filename: str = "WinMigrate.exe",
+    description: str = DESCRIPTION,
+) -> str:
+    """The VSVersionInfo literal PyInstaller's --version-file expects.
+
+    The build number goes in the fourth place, which Windows allows 65535 for.
+    """
     numbers = version_tuple(version)
+    if build.isdigit():
+        numbers = (*numbers[:3], int(build) % 65536)
+        version = f"{version} (build {build})"
     return f"""VSVersionInfo(
   ffi=FixedFileInfo(
     filevers={numbers}, prodvers={numbers},
@@ -56,10 +67,10 @@ def version_info(version: str = __version__) -> str:
       StringTable(
         '040904B0',
         [StringStruct('CompanyName', {COMPANY!r}),
-         StringStruct('FileDescription', {DESCRIPTION!r}),
+         StringStruct('FileDescription', {description!r}),
          StringStruct('FileVersion', {version!r}),
          StringStruct('InternalName', {PRODUCT!r}),
-         StringStruct('OriginalFilename', 'WinMigrate.exe'),
+         StringStruct('OriginalFilename', {filename!r}),
          StringStruct('ProductName', {PRODUCT!r}),
          StringStruct('ProductVersion', {version!r})])
     ]),
@@ -69,10 +80,27 @@ def version_info(version: str = __version__) -> str:
 """
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--build", default="", help="the build number to stamp in")
+    build = parser.parse_args(argv).build
+    if build and not build.isdigit():
+        parser.error("the build number has to be a number")
+    if build:
+        (ROOT / "winmigrate" / "_build.py").write_text(
+            f'"""Written by build_assets.py. Not in the repository."""\n\nBUILD = "{build}"\n',
+            encoding="utf-8",
+        )
     Path("winmigrate.ico").write_bytes(ico_bytes())
-    Path("version_info.txt").write_text(version_info(), encoding="utf-8")
-    print(f"wrote winmigrate.ico and version_info.txt for {PRODUCT} {__version__}")
+    Path("version_info.txt").write_text(version_info(build=build), encoding="utf-8")
+    Path("version_info_cli.txt").write_text(
+        version_info(
+            build=build, filename="winmigrate-cli.exe",
+            description=f"{DESCRIPTION} (command line)",
+        ),
+        encoding="utf-8",
+    )
+    print(f"wrote the icon and version stamps for {PRODUCT} {__version__} build {build or '-'}")
     return 0
 
 
