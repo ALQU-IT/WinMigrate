@@ -52,10 +52,10 @@ def saved_names(scan, config, env, tmp_path):
 def test_folders_named_like_build_output_are_kept_when_nothing_built_them(home, tmp_path):
     for name in ("Build", "Bin", "Target", "dist", "Cache", "Cookies", "obj", "venv"):
         write(home, f"Documents/{name}/letter.txt")
-    write(home, "Documents/target")
+    write(home, "Documents/plans/target")
     names = saved_names(*scan_of(home), tmp_path)
     assert len([n for n in names if n.endswith("letter.txt")]) == 8
-    assert "data/user_files/Documents/target" in names
+    assert "data/user_files/Documents/plans/target" in names
 
 
 @pytest.mark.parametrize(
