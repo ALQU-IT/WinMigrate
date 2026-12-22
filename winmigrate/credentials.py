@@ -65,9 +65,8 @@ MAX_BACKUP_BYTES = 8 * 1024 * 1024
 #: Not a Settings page: this dialog is the only place Windows exposes them.
 MANAGER_COMMAND = ("rundll32.exe", "keymgr.dll,KRShowKeyMgr")
 
-_TARGET = re.compile(r"^\s*Target:\s*(?P<target>.+?)\s*$", re.MULTILINE)
-_USER = re.compile(r"^\s*User:\s*(?P<user>.+?)\s*$", re.MULTILINE)
-_TYPE = re.compile(r"^\s*Type:\s*(?P<type>.+?)\s*$", re.MULTILINE)
+#: A ``label: value`` line. The labels are in the language of Windows.
+_LABELLED = re.compile(r"^\s*[^:\r\n]+:[ \t]*(?P<value>.*\S)\s*$")
 
 
 def parse_cmdkey(output: str) -> list[dict[str, str]]:
@@ -77,23 +76,18 @@ def parse_cmdkey(output: str) -> list[dict[str, str]]:
     passwords, and there is no switch that makes it -- which is exactly why it
     is the one used here.
 
-    Entries are separated by blank lines and each begins with a Target line.
-    The English labels are matched, the same limitation as the Wi-Fi listing,
-    and a machine in another display language yields an empty list rather than
-    a wrong one.
+    Entries are separated by blank lines. Each begins with the target, whose
+    value holds ``target=`` whatever language the label before it is in; the
+    type and the user follow in that order.
     """
     entries: list[dict[str, str]] = []
-    for block in re.split(r"\n\s*\n", output or ""):
-        target = _TARGET.search(block)
-        if not target:
+    for block in re.split(r"\r?\n\s*\n", output or ""):
+        found = [match.group("value") for match in map(_LABELLED.match, block.splitlines()) if match]
+        start = next((i for i, value in enumerate(found) if "target=" in value.lower()), None)
+        if start is None:
             continue
-        user = _USER.search(block)
-        kind = _TYPE.search(block)
-        entries.append({
-            "target": target.group("target"),
-            "type": kind.group("type") if kind else "",
-            "user": user.group("user") if user else "",
-        })
+        target, kind, user = (found[start:] + ["", ""])[:3]
+        entries.append({"target": target, "type": kind, "user": user})
     return entries
 
 

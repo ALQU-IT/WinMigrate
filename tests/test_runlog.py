@@ -143,7 +143,7 @@ def test_the_shadow_copy_wait_is_announced_before_it_starts(monkeypatch, tmp_pat
     monkeypatch.setattr(capture_mod.vss, "is_windows", lambda: True)
     monkeypatch.setattr(capture_mod.vss, "volume_of", lambda path: "C:")
     monkeypatch.setattr(
-        capture_mod.vss, "create", lambda volume: (events.append("create"), FakeShadow())[1]
+        capture_mod.vss, "create", lambda volume, cancel=None: (events.append("create"), FakeShadow())[1]
     )
     monkeypatch.setattr(capture_mod.vss, "usable_for", lambda shadow, probe: True)
 

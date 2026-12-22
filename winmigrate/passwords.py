@@ -72,6 +72,8 @@ EXPORT_PAGES: dict[str, str] = {
     "vivaldi": "vivaldi://settings/passwords",
     "chromium": "chrome://password-manager/settings",
     "firefox": "about:logins",
+    "opera": "opera://password-manager/passwords",
+    "opera_gx": "opera://password-manager/passwords",
 }
 
 #: What a browser will actually accept from *us*, which is rarely the page
@@ -103,6 +105,8 @@ LANDING_PAGES: dict[str, str] = {
     "vivaldi": "vivaldi://settings/",
     "chromium": "chrome://settings/",
     "firefox": "about:logins",
+    "opera": "opera://settings/",
+    "opera_gx": "opera://settings/",
 }
 
 
@@ -226,7 +230,7 @@ def synced_browsers(env: Environment) -> list[CloudAccount]:
     profiles = _browser_profiles(env)
     accounts: list[CloudAccount] = []
     for profile in profiles:
-        if not profile.state.sync_on:
+        if not profile.state.passwords_synced:
             continue
         same = [p for p in profiles if p.browser_key == profile.browser_key]
         accounts.append(
@@ -256,7 +260,7 @@ def export_targets(env: Environment) -> list[ExportTarget]:
 
     targets: list[ExportTarget] = []
     for profile in profiles:
-        if profile.state.sync_on:
+        if profile.state.passwords_synced:
             continue  # synced -- no local export needed
         same = [p for p in profiles if p.browser_key == profile.browser_key]
         targets.append(
@@ -266,7 +270,12 @@ def export_targets(env: Environment) -> list[ExportTarget]:
                 engine=profile.engine,
                 export_page=EXPORT_PAGES.get(profile.browser_key, ""),
                 account_email=profile.state.account_email,
-                profile_id=profile.profile_dir.name,
+                # Where the user data folder is itself the profile, as in Opera
+                # GX, there is no folder name to ask the browser for.
+                profile_id=(
+                    "" if (profile.profile_dir / "Local State").is_file()
+                    else profile.profile_dir.name
+                ),
                 profile_name=profile.display_name if len(same) > 1 else "",
                 suffix=profile_suffix(profile, same),
             )
@@ -522,7 +531,13 @@ BROWSER_EXECUTABLES: dict[str, str] = {
     "vivaldi": "vivaldi.exe",
     "chromium": "chrome.exe",
     "firefox": "firefox.exe",
+    "opera": "opera.exe",
+    "opera_gx": "opera.exe",
 }
+
+#: Opera and Opera GX are both ``opera.exe``, so asking Windows for that name
+#: can start the wrong one. These are only looked for where they install.
+SHARED_EXECUTABLE = frozenset({"opera", "opera_gx"})
 
 APP_PATHS_KEY = r"Software\Microsoft\Windows\CurrentVersion\App Paths"
 
@@ -561,6 +576,14 @@ WELL_KNOWN_INSTALLS: dict[str, tuple[str, ...]] = {
         r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
         r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe",
     ),
+    "opera": (
+        r"%LOCALAPPDATA%\Programs\Opera\opera.exe",
+        r"%ProgramFiles%\Opera\opera.exe",
+    ),
+    "opera_gx": (
+        r"%LOCALAPPDATA%\Programs\Opera GX\opera.exe",
+        r"%ProgramFiles%\Opera GX\opera.exe",
+    ),
 }
 
 
@@ -574,7 +597,7 @@ def browser_executable(target: ExportTarget, env: Environment) -> Path | None:
     executable = BROWSER_EXECUTABLES.get(target.browser_key)
     if not executable:
         return None
-    for hive in (HKCU, HKLM):
+    for hive in () if target.browser_key in SHARED_EXECUTABLE else (HKCU, HKLM):
         raw = env.read_registry_value(hive, f"{APP_PATHS_KEY}\\{executable}", "")
         if isinstance(raw, str) and raw.strip():
             candidate = Path(raw.strip().strip('"'))

@@ -320,6 +320,25 @@ copying what it points at. A solid colour is three numbers. A slideshow points
 at a folder of pictures, which is not a setting this can reproduce, so it is
 named and handed over.
 
+## Writing the bundle
+
+The bundle is written as `<name>.dat.part`, flushed to the drive and then
+renamed over the old one, so a backup already there survives until there is a
+finished one. An error *reading* costs one file: up to 8 MB it is left out,
+past that its tar header is already written, so the unreadable part is zero
+bytes and the item lists it under `damaged_files`. An error *writing* stops the
+backup (`BundleWriteError`), as does the caller's `cancel` event
+(`CaptureCancelled`); either way the unfinished file is deleted.
+
+Each fixed drive the plan reads from gets a shadow copy of its own. Windows
+cannot be interrupted while making one, so on a timeout or a stop a marker file
+tells the PowerShell that is still running to delete what it made.
+
+Empty folders are directory members, outside the file count and the digest.
+Hidden, read-only and system attributes and the creation time travel as the
+PAX fields `WINMIGRATE.attrs` and `WINMIGRATE.btime`; readers that do not know
+them ignore them. Compressed bundles have a full flush point about every 4 MB.
+
 ## Skip accounting
 
 A migration tool that quietly drops data is worse than one that copies too much,
@@ -344,6 +363,10 @@ Two rules keep the numbers honest:
   a different file already there, writing the backup's copy beside it as
   "name (from the old PC)". A client that does not report the state is left
   alone, with a note, rather than guessed at.
+* **A name is not evidence.** `Build`, `Bin`, `Target` and the like are left
+  out as build output only beside the project file that makes them (or inside
+  AppData). Files loose in the profile folder, unknown dot folders (as secrets)
+  and a OneDrive folder no account claims are all in the plan.
 * **Company apps go back to the company.** A program installed by Intune
   (through Company Portal, or pushed) is found from Intune's own records:
   `EnterpriseDesktopAppManagement` for MSI packages, matched exactly by product

@@ -7,14 +7,17 @@ which keeps "what the preview promised" and "what capture does" the same list.
 
 from __future__ import annotations
 
+import glob
 import logging
 import os
+import stat
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 from ..config import (
     PROFILE_DIRS_NOT_USER_DATA,
+    PROFILE_LEGACY_LINKS,
     ScanConfig,
     config_for_item,
     looks_like_cloud_folder,
@@ -30,14 +33,22 @@ from ..models import (
     RestoreSpec,
     RestoreStrategy,
     ScanResult,
+    Sensitivity,
     Severity,
     SkipReason,
     SyncRoot,
     utcnow,
 )
-from ..platform_win import KNOWN_FOLDERS, Environment, expose_cloud_placeholders
+from ..platform_win import (
+    CLOUD_PLACEHOLDER_MASK,
+    KNOWN_FOLDERS,
+    Environment,
+    expose_cloud_placeholders,
+    is_link,
+)
 from .. import compression
 from ..util import paths as pathutil
+from ..util import staging
 from . import syncroots as syncroots_mod
 from .userfiles import TreeMeasurement, measure_tree
 
@@ -61,6 +72,7 @@ def run_scan(
     env = env or _environment_for(config)
     started = time.monotonic()
 
+    staging.sweep()
     # Before the first directory is listed, so every walk sees the same thing.
     expose_cloud_placeholders(env)
     source = detect_source_machine(profile_path=str(env.profile_root))
@@ -107,6 +119,8 @@ def run_scan(
     long_paths = _scan_known_folders(config, env, result, progress)
     if config.include_other_profile_dirs:
         long_paths += _scan_other_profile_dirs(config, env, result, progress)
+        _scan_loose_files(config, env, result)
+    long_paths += _scan_extra_folders(config, env, result, progress)
     _record_sync_roots(result)
     _scan_unsynced(config, env, result, progress)
     _add_sync_followups(result)
@@ -133,6 +147,8 @@ def run_scan(
     _scan_credentials(env, result, config, progress)
     _scan_associations(env, result, progress)
     _scan_tasks(env, result, progress)
+    if config.include_other_profile_dirs:
+        _scan_dot_entries(env, result, config, progress)
     # Last: it takes what nothing above already carries.
     _scan_found_app_settings(env, result, config, progress)
     _note_long_paths(result, long_paths)
@@ -228,13 +244,41 @@ def _scan_known_folders(
             # The archive path carries the folder's real name, not the internal
             # id, so a bundle restores to correctly-named folders on its own.
             # Ids stay stable and lowercase; the two are deliberately separate.
-            archive_path=f"data/user_files/{path.name or folder_id}",
+            archive_path=_free_archive_path(
+                result, f"data/user_files/{path.name or folder_id}", folder_id
+            ),
             restore_target=_restore_target(folder_id, path, env),
         )
         _note_redirection(item, path, env)
         long_paths += measurement.long_path_count
         result.items.append(item)
     return long_paths
+
+
+def _free_archive_path(result: ScanResult, wanted: str, told_apart_by: str) -> str:
+    """``wanted``, or a variation on it when another item already goes there.
+
+    Pictures on ``D:\\Media`` and Videos on ``E:\\Media`` are two folders of
+    one name, and in one place in the bundle each would overwrite the other's
+    files. Without regard to case, because the disk it is unpacked on has none.
+    """
+    taken = {item.archive_path.lower() for item in result.items if item.archive_path}
+    if wanted.lower() not in taken:
+        return wanted
+    path = f"{wanted} ({told_apart_by})"
+    number = 2
+    while path.lower() in taken:
+        path = f"{wanted} ({told_apart_by} {number})"
+        number += 1
+    return path
+
+
+def _free_id(result: ScanResult, wanted: str) -> str:
+    taken = {item.id for item in result.items}
+    item_id, number = wanted, 2
+    while item_id in taken:
+        item_id, number = f"{wanted}-{number}", number + 1
+    return item_id
 
 
 def _excluded_known_folder(
@@ -252,7 +296,8 @@ def _excluded_known_folder(
     relative = pathutil.relative_posix(path, env.profile_root)
     name = path.name or folder_id
     if not (
-        config.is_excluded(relative, name) or config.is_excluded(relative, folder_id)
+        config.is_excluded(relative, name, is_dir=True)
+        or config.is_excluded(relative, folder_id, is_dir=True)
     ):
         return None
 
@@ -326,11 +371,13 @@ def _scan_other_profile_dirs(
         return 0
 
     long_paths = 0
+    names = {entry.name.lower() for entry in entries}
 
     for entry in entries:
         try:
             if not entry.is_dir(follow_symlinks=False):
                 continue
+            linked = _is_link(entry.stat(follow_symlinks=False))
         except OSError:
             continue
         name = entry.name
@@ -340,6 +387,8 @@ def _scan_other_profile_dirs(
         key = pathutil.normalize_key(entry_path)
         if name.lower() in PROFILE_DIRS_NOT_USER_DATA or name.startswith("."):
             continue
+        if linked and name.lower() in PROFILE_LEGACY_LINKS:
+            continue
         if key in known_paths or key in sync_paths:
             continue
         # Named like a cloud folder, but no sync client claims it. Capturing it
@@ -348,10 +397,19 @@ def _scan_other_profile_dirs(
         # user looking at one OneDrive folder being copied in full and another
         # beside it skipped, with no way to tell why.
         unclaimed_cloud = looks_like_cloud_folder(name)
-        if config.is_excluded(pathutil.relative_posix(entry_path, env.profile_root), name):
+        if config.is_excluded(
+            name, name, is_dir=True, siblings=lambda: names, path=entry_path
+        ):
             continue
         _emit(progress, f"Scanning {name}")
-        measurement = measure_tree(entry_path, config, env, result.sync_roots)
+        # Documents moved to a folder in here is an item of its own. Taken a
+        # second time it would come back twice.
+        elsewhere = _patterns_for(
+            [path for path in known_paths if pathutil.is_within(path, entry_path)], env
+        )
+        measurement = measure_tree(
+            entry_path, config.with_excludes(elsewhere), env, result.sync_roots
+        )
         long_paths += measurement.long_path_count
         item = _item_from_measurement(
             item_id=f"files:other:{name.lower()}",
@@ -361,24 +419,260 @@ def _scan_other_profile_dirs(
             archive_path=f"data/user_files/_other/{name}",
             restore_target=f"%USERPROFILE%\\{name}",
         )
+        if elsewhere:
+            item.record = {"exclude": elsewhere}
         if unclaimed_cloud and item.action is Action.CAPTURE:
-            item.notes.append(
-                Note(
-                    Severity.WARNING,
-                    f"{name} is named like a cloud folder, but no sync client on "
-                    f"this machine claims it.",
-                    "It is being copied in full. If it is still syncing, signing in "
-                    "on the new machine would bring it back and you can leave it "
-                    "out; if the client is gone, this may be the only copy.",
-                )
-            )
-            result.add_note(
-                Severity.WARNING,
-                f"{name} looks like a cloud folder but is not registered as one",
-                "Captured in full rather than skipped. See the item's note.",
-            )
+            _note_unclaimed_cloud(item, name, result)
         result.items.append(item)
     return long_paths
+
+
+def _note_unclaimed_cloud(item: Item, name: str, result: ScanResult) -> None:
+    item.notes.append(
+        Note(
+            Severity.WARNING,
+            f"{name} is named like a cloud folder, but no sync client on "
+            f"this machine claims it.",
+            "It is being copied in full. If it is still syncing, signing in "
+            "on the new machine would bring it back and you can leave it "
+            "out; if the client is gone, this may be the only copy.",
+        )
+    )
+    result.add_note(
+        Severity.WARNING,
+        f"{name} looks like a cloud folder, but no signed-in program looks after "
+        "it, so all of it is in the backup",
+        "Captured in full rather than skipped. See the item's note.",
+    )
+
+
+def _is_link(stat_result: os.stat_result) -> bool:
+    return stat.S_ISLNK(stat_result.st_mode) or is_link(
+        getattr(stat_result, "st_file_attributes", 0), getattr(stat_result, "st_reparse_tag", 0)
+    )
+
+
+def _patterns_for(paths: list[str], env: Environment) -> list[str]:
+    """Exclusion patterns that match exactly these paths and nothing else."""
+    return [glob.escape(pathutil.relative_posix(path, env.profile_root)) for path in paths]
+
+
+def _root_files(env: Environment, *, dotted: bool) -> list[tuple[Path, os.stat_result]]:
+    """The ordinary files directly in the profile folder."""
+    found = []
+    try:
+        entries = sorted(os.scandir(pathutil.extended(env.profile_root)), key=lambda e: e.name)
+    except OSError:
+        return []  # already said, by the pass over the folders
+    for entry in entries:
+        if entry.name.startswith(".") is not dotted:
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            stat_result = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        attributes = getattr(stat_result, "st_file_attributes", 0)
+        if _is_link(stat_result) or attributes & CLOUD_PLACEHOLDER_MASK:
+            continue
+        found.append((env.profile_root / entry.name, stat_result))
+    return found
+
+
+#: Windows' own files in a profile folder, past the ones the exclusions name.
+_PROFILE_FILES_OF_WINDOWS = frozenset({"ntuser.ini", "ntuser.pol"})
+
+
+def _scan_loose_files(config: ScanConfig, env: Environment, result: ScanResult) -> None:
+    """Files saved straight into ``C:\\Users\\me``, in no folder at all.
+
+    Not where files are meant to go, and where a terminal, a script or a
+    "Save as" that opened there puts them. An item each: together they are not
+    a folder that could be put back as one.
+    """
+    for path, stat_result in _root_files(env, dotted=False):
+        name = path.name
+        if name.lower() in _PROFILE_FILES_OF_WINDOWS or config.is_excluded(
+            name, name, is_dir=False
+        ):
+            continue
+        result.items.append(_file_item(
+            _free_id(result, f"files:loose:{name.lower()}"), path, stat_result.st_size,
+            _free_archive_path(result, f"data/user_files/_other/{name}", "file"),
+            f"%USERPROFILE%\\{name}",
+        ))
+
+
+def _file_item(item_id: str, path: Path, size: int, archive_path: str, target: str) -> Item:
+    return Item(
+        id=item_id,
+        category=Category.USER_FILES,
+        kind=Kind.FILE,
+        title=path.name,
+        source_path=str(path),
+        archive_path=archive_path,
+        size_bytes=size,
+        file_count=1,
+        compressible_bytes=0 if compression.is_incompressible(path.name) else size,
+        restore=RestoreSpec(target=target, strategy=RestoreStrategy.MERGE),
+    )
+
+
+def _scan_extra_folders(
+    config: ScanConfig, env: Environment, result: ScanResult, progress: ProgressCallback | None
+) -> int:
+    """Folders outside the profile: the ones asked for, and a OneDrive left behind."""
+    long_paths = 0
+    for folder in config.extra_folders:
+        path = env.resolve_path(folder)
+        _emit(progress, f"Scanning {path}")
+        long_paths += add_extra_folder(result, path, config, env)[1]
+    if not config.skip_synced:
+        return long_paths
+    for path in syncroots_mod.left_behind_onedrive(env):
+        if pathutil.is_within(path, env.profile_root):
+            continue  # found with the other folders in the profile
+        _emit(progress, f"Scanning {path}")
+        item, count = add_extra_folder(result, path, config, env)
+        long_paths += count
+        if item is not None and item.action is Action.CAPTURE:
+            _note_unclaimed_cloud(item, path.name, result)
+    return long_paths
+
+
+def add_extra_folder(
+    result: ScanResult, path: Path, config: ScanConfig, env: Environment
+) -> tuple[Item | None, int]:
+    """Put a folder (or file) from anywhere into the plan.
+
+    Returns the item and how many of its paths are very long. No item, and a
+    note saying why, when it is not there or is in the plan already.
+    """
+    if not path.exists():
+        result.add_note(Severity.WARNING, f"{path} was asked for and is not there")
+        return None, 0
+    for item in result.items:
+        if (
+            item.source_path
+            and item.archive_path
+            and item.action is Action.CAPTURE
+            and pathutil.is_within(path, item.source_path)
+            and not (item.record or {}).get("unsynced_from")
+        ):
+            result.add_note(Severity.INFO, f"{path} is already part of {item.title}")
+            return None, 0
+    # A whole drive has no name of its own: "D:\\" becomes "D drive".
+    name = path.name or f"{str(path)[:1].upper()} drive"
+    item_id = _free_id(result, f"files:extra:{name.lower()}")
+    archive_path = _free_archive_path(result, f"data/user_files/_other/{name}", "extra")
+    target = f"%USERPROFILE%\\{name}"
+    if path.is_file():
+        item, long_paths = _file_item(item_id, path, path.stat().st_size, archive_path, target), 0
+    else:
+        measurement = measure_tree(path, config, env, result.sync_roots)
+        long_paths = measurement.long_path_count
+        item = _item_from_measurement(
+            item_id=item_id, title=str(path), path=path, measurement=measurement,
+            archive_path=archive_path, restore_target=target,
+        )
+    item.record = {"original_path": str(path)}
+    result.items.append(item)
+    return item, long_paths
+
+
+#: What the folders named with a dot hold that comes back by itself, or is a
+#: download. Relative to the profile; ``None`` leaves out the whole folder.
+DOT_FOLDERS_REBUILT: dict[str, tuple[str, ...] | None] = {
+    ".android": ("avd", "cache"),
+    ".bun": ("install",),
+    ".cache": None,
+    ".cargo": ("registry", "git", "bin"),
+    ".conda": ("pkgs", "envs"),
+    ".cursor": ("extensions",),
+    ".dotnet": None,
+    ".gradle": None,
+    ".lmstudio": ("models", "extensions"),
+    ".m2": ("repository", "wrapper"),
+    ".npm": None,
+    ".nuget": None,
+    ".nvm": ("versions", ".cache"),
+    ".ollama": ("models",),
+    ".platformio": ("packages", "platforms", ".cache"),
+    ".pnpm-store": None,
+    ".pyenv": None,
+    ".rustup": None,
+    ".templateengine": None,
+    ".virtualenvs": None,
+    ".vscode": ("extensions",),
+    ".vscode-insiders": ("extensions",),
+    ".vscode-oss": ("extensions",),
+}
+
+#: Past this a folder nobody recognised is offered rather than taken.
+DOT_FOLDER_LIMIT = 200 * 1024 * 1024
+
+
+def _scan_dot_entries(
+    env: Environment, result: ScanResult, config: ScanConfig, progress: ProgressCallback | None
+) -> None:
+    """The dot files and folders no table names, such as ``.vimrc``.
+
+    Settings of command-line programs, and many hold a token in plain sight, so
+    all of them are treated as secret: encrypted only, and left out by
+    ``--files-only``.
+    """
+    _emit(progress, "Checking other settings folders")
+    claimed = [
+        item.source_path for item in result.items
+        if item.source_path and item.kind in (Kind.TREE, Kind.FILE)
+    ]
+    found: list[tuple[Path, Kind]] = [
+        (path, Kind.FILE) for path, _stat in _root_files(env, dotted=True)
+    ]
+    try:
+        for entry in os.scandir(pathutil.extended(env.profile_root)):
+            if (
+                entry.name.startswith(".")
+                and entry.is_dir(follow_symlinks=False)
+                and not _is_link(entry.stat(follow_symlinks=False))
+            ):
+                found.append((env.profile_root / entry.name, Kind.TREE))
+    except OSError:
+        log.warning("could not list %s for settings folders", env.profile_root)
+    items = []
+    for path, kind in sorted(found):
+        name = path.name
+        rebuilt = DOT_FOLDERS_REBUILT.get(name.lower(), ())
+        if rebuilt is None or any(pathutil.is_within(path, other) for other in claimed):
+            continue
+        if config.is_excluded(name, name, is_dir=kind is Kind.TREE, path=path):
+            continue
+        exclude = [f"{glob.escape(name)}/{part}" for part in rebuilt] + _patterns_for(
+            [other for other in claimed if pathutil.is_within(other, path)], env
+        )
+        items.append(Item(
+            id=_free_id(result, f"dev:other:{name.lower()}"),
+            category=Category.DEV_CONFIG,
+            kind=kind,
+            title=f"{name} (settings)",
+            source_path=str(path),
+            archive_path=f"secrets/{name}",
+            sensitivity=Sensitivity.SECRET,
+            record={"exclude": exclude} if exclude else None,
+            restore=RestoreSpec(
+                target=f"%USERPROFILE%\\{name}", strategy=RestoreStrategy.MERGE
+            ),
+        ))
+    _measure_capture_items(items, config, env)
+    for item in items:
+        if item.action is not Action.CAPTURE or not item.file_count:
+            continue
+        if config.files_only:
+            item.action, item.skip_reason = Action.SKIP, SkipReason.FILES_ONLY_MODE
+        elif item.size_bytes > DOT_FOLDER_LIMIT and not config.all_app_settings:
+            item.action, item.skip_reason = Action.SKIP, SkipReason.OPTIONAL
+        result.items.append(item)
 
 
 def _item_from_measurement(
@@ -492,6 +786,12 @@ def _scan_unsynced(
         )
         if not found.readable:
             log.info("%s does not report which files it has uploaded", root.root)
+            result.add_note(
+                Severity.WARNING,
+                f"{label} is not in the backup, and {root.provider} does not say whether "
+                "everything in it has been uploaded",
+                f"Check that it has finished syncing before the old machine goes: {root.root}",
+            )
             if report is not None:
                 report.notes.append(Note(
                     Severity.INFO,

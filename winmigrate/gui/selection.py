@@ -47,6 +47,11 @@ class Row:
     reason: str = ""
 
 
+#: Left out, and the person can still say otherwise: only offered, or unticked
+#: by them the last time this page was up.
+CHOOSABLE_SKIPS = (SkipReason.OPTIONAL, SkipReason.DESELECTED)
+
+
 def rows_for(scan: ScanResult) -> list[Row]:
     """The list the GUI shows after a scan, in report order."""
     rows: list[Row] = []
@@ -55,7 +60,7 @@ def rows_for(scan: ScanResult) -> list[Row]:
             continue
         capturable = item.action is Action.CAPTURE
         # Found and offered: choosable, but unticked until somebody ticks it.
-        offered = item.action is Action.SKIP and item.skip_reason is SkipReason.OPTIONAL
+        offered = item.action is Action.SKIP and item.skip_reason in CHOOSABLE_SKIPS
         rows.append(
             Row(
                 item_id=item.id,
@@ -95,6 +100,8 @@ def apply(scan: ScanResult, selected_ids: set[str]) -> ScanResult:
 
     The other way round for what the scan only offered (skip reason
     ``optional``): ticked, it is captured; left unticked, it stays as it was.
+    And for what was unticked here before: somebody who goes back and ticks it
+    again wants it.
 
     Items the scan already decided against are left exactly as they are: their
     existing skip reason is the true one and overwriting it with "deselected"
@@ -103,8 +110,7 @@ def apply(scan: ScanResult, selected_ids: set[str]) -> ScanResult:
     for item in scan.items:
         if item.kind not in SELECTABLE_KINDS:
             continue
-        if item.action is Action.SKIP and item.skip_reason is SkipReason.OPTIONAL:
-            # Offered unticked; ticking it is what takes it.
+        if item.action is Action.SKIP and item.skip_reason in CHOOSABLE_SKIPS:
             if item.id in selected_ids:
                 item.action = Action.CAPTURE
                 item.skip_reason = None

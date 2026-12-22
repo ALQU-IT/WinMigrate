@@ -314,6 +314,12 @@
             "sha256-tree-v1"
           ]
         },
+        "damaged_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "record": {
           "type": "object"
         },

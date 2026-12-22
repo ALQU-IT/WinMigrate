@@ -3,7 +3,7 @@ from pathlib import Path
 import time
 from winmigrate.models import SyncRoot
 from winmigrate.platform_win import Environment
-from winmigrate.scan import syncroots
+from winmigrate.scan import syncroots, unsynced
 
 
 def test_onedrive_is_detected_from_the_registry(env: Environment, profile: Path):
@@ -14,11 +14,22 @@ def test_onedrive_is_detected_from_the_registry(env: Environment, profile: Path)
     assert onedrive[0].account_hint == "personal: alice@example.com"
 
 
-def test_onedrive_falls_back_to_the_folder_when_the_registry_is_silent(profile: Path):
+def test_onedrive_falls_back_to_the_folder_when_the_registry_is_silent(
+    profile: Path, monkeypatch
+):
+    """The registry is quiet and Windows still says the folder is a synced one."""
+    monkeypatch.setattr(unsynced, "reports_sync_state", lambda root, env: True)
     env = Environment.fixture(profile, {})
     roots = syncroots.detect(env)
     assert [root.provider for root in roots] == ["onedrive"]
     assert roots[0].account_hint is None
+
+
+def test_a_signed_out_onedrive_folder_with_files_is_not_a_sync_root(profile: Path):
+    """Signing in on the new machine brings back nothing of what is in it."""
+    env = Environment.fixture(profile, {})
+    assert syncroots.detect(env) == []
+    assert syncroots.left_behind_onedrive(env) == [profile / "OneDrive"]
 
 
 def test_nextcloud_config_yields_local_folders():
@@ -49,7 +60,7 @@ def test_nextcloud_is_detected_from_appdata(profile: Path):
     (profile / "Nextcloud").mkdir()
     env = Environment.fixture(profile, {})
     providers = {root.provider for root in syncroots.detect(env)}
-    assert providers == {"onedrive", "nextcloud"}
+    assert providers == {"nextcloud"}
 
 
 def test_find_root_for_prefers_the_deepest_match():
