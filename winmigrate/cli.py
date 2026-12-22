@@ -1257,7 +1257,22 @@ INTERRUPTED = {
 }
 
 
+def _print_what_it_can() -> None:
+    """Show a "?" for a character the output cannot hold, instead of stopping.
+
+    Sent to a file or another program, output is written in the ANSI code page,
+    which has no tick mark. A scheduled backup ended there, before its first
+    byte, over a table nobody was going to look at.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass  # not a real stream: a test's, or none at all
+
+
 def main(argv: list[str] | None = None) -> int:
+    _print_what_it_can()
     parser = build_parser()
     args = parser.parse_args(argv)
     console = Console(stderr=False, quiet=args.quiet)
