@@ -383,10 +383,16 @@ def test_a_message_in_another_code_page_is_still_a_shadow_copy_error(monkeypatch
         vss._run_powershell("anything")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="uses a shell script in place of PowerShell")
 def test_giving_up_on_a_shadow_copy_leaves_a_marker_for_it_to_undo_itself(monkeypatch, tmp_path):
+    class StillBusy:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def communicate(self, timeout=None):
+            raise vss.subprocess.TimeoutExpired("powershell", timeout)
+
     monkeypatch.setattr(vss.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(vss, "_powershell_command", lambda script: ["sleep", "3"])
+    monkeypatch.setattr(vss.subprocess, "Popen", StillBusy)
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(vss.ShadowCopyError, match="stopped"):

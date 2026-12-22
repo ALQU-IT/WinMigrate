@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
+import realmachine
 
 from winmigrate.platform_win import USER_SHELL_FOLDERS_KEY, Environment
 
 os.environ.setdefault("WINMIGRATE_ALLOW_NON_WINDOWS", "1")
+realmachine.watch()
 
 
 def write(root: Path, relative: str, size: int = 100) -> Path:
@@ -74,17 +77,43 @@ def snapshot(root: Path) -> dict[str, int]:
 def _no_real_token(monkeypatch):
     """Keep the account running the tests out of the answers.
 
-    On a Windows build agent the real process token would be read, and what
-    kind of account the agent runs as would decide what a test sees. A test
-    that cares sets its own.
+    On Windows the real process token would be read, and what kind of account
+    runs the tests would decide what a test sees: the build agent is an
+    administrator, a person at their own PC is not, and the same test asked one
+    of them for administrator rights and not the other. Both now see what the
+    build agent sees. A test that cares sets its own.
     """
+    from winmigrate import vss
     from winmigrate.gui import elevate
 
     monkeypatch.setattr(elevate, "_elevation_type", lambda: None)
+    if vss.is_windows():
+        monkeypatch.setattr(vss, "is_elevated", lambda: True)
 
 
 @pytest.fixture(autouse=True)
-def _own_temp_folder(tmp_path_factory, monkeypatch):
-    """Scans clear out what a crashed run left in the temp folder. Under test
-    that must never be the real one, on a build agent or on somebody's PC."""
-    monkeypatch.setattr("tempfile.tempdir", str(tmp_path_factory.mktemp("temp")))
+def _leaves_the_computer_alone(monkeypatch, tmp_path_factory):
+    """Fail a test that reaches past its fakes. See realmachine.py."""
+    from winmigrate import reinstall
+    from winmigrate.gui import defaults
+
+    own = tmp_path_factory.mktemp("machine")
+    monkeypatch.setattr(tempfile, "tempdir", realmachine.scratch(own))
+    # Beside "the program", which for a checkout is the checkout.
+    beside = defaults.program_directory
+    monkeypatch.setattr(
+        defaults, "program_directory",
+        lambda: beside() if getattr(defaults.sys, "frozen", False) else own,
+    )
+    # Asking this computer's winget which options it knows changes nothing, but
+    # the answer would differ from one computer to the next.
+    asked = reinstall.install_flags
+    monkeypatch.setattr(
+        reinstall, "install_flags", lambda runner=None: asked(runner) if runner else ()
+    )
+    realmachine.attempts.clear()
+    yield
+    tried = list(realmachine.attempts)
+    realmachine.attempts.clear()
+    if tried:
+        pytest.fail("reached the real computer: " + "; ".join(tried))

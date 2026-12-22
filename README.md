@@ -415,7 +415,9 @@ one is available, runs Microsoft's `winget`, which contacts its own sources.
 
 ## Development
 
-The test suite runs on any OS: the Windows layer sits behind one
+The test suite changes nothing on the computer it runs on: `tests/realmachine.py`
+refuses, and fails, any test that would start a program, write the registry or
+ask for administrator rights. It runs on any OS: the Windows layer sits behind one
 `Environment` object that tests build over a fixture profile tree.
 
 ```bash

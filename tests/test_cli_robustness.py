@@ -28,7 +28,7 @@ def backup(tmp_path: Path, monkeypatch):
         secret.write_bytes(passphrase_bytes)
         bundle = tmp_path / "b.dat"
         assert cli.main([
-            "capture", "--profile-root", str(profile), "-o", str(bundle), "--yes",
+            "capture", "--profile-root", str(profile), "-o", str(bundle), "--yes", "--no-vss",
             "--no-software", "--passphrase-file", str(secret), *extra,
         ]) == 0
         return bundle

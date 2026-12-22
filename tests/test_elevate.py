@@ -217,10 +217,12 @@ def test_an_ordinary_window_does_not_go_near_tokens(monkeypatch, tmp_path):
     assert calls == ["elevated"]
 
 
-def test_nothing_is_launched_off_windows(tmp_path):
+def test_nothing_is_launched_off_windows(tmp_path, monkeypatch):
     from pathlib import Path
 
     from winmigrate import winlaunch
+
+    monkeypatch.setattr(winlaunch, "is_windows", lambda: False)
 
     assert winlaunch.launch(Path(tmp_path / "brave.exe"), ["x"]) is False
     assert winlaunch.launch_as_shell_user(Path(tmp_path / "brave.exe"), ["x"]) is False
