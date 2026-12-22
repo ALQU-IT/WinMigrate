@@ -29,7 +29,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from . import capture as capture_mod, compression as compression_mod, logging_setup, presets, report, restore as restore_mod, version_text, vss
+from . import capture as capture_mod, compression as compression_mod, keepawake, logging_setup, presets, report, restore as restore_mod, version_text, vss
 from .config import ScanConfig, config_from_dict, load_config_file
 from .gui import elevate as elevate_mod
 from .util import humanize
@@ -193,8 +193,8 @@ def _add_reinstall_arguments(parser: argparse.ArgumentParser) -> None:
         "--office",
         type=Path,
         metavar="SETUP_EXE",
-        help="run Office setup.exe with the generated configuration "
-        "(setup.exe comes from the Office Deployment Tool, which you download)",
+        help="run this Office setup.exe with the generated configuration "
+        "(not needed with --apps, which fetches Microsoft's tool itself)",
     )
     parser.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     # How the window's elevated helper reports back: one JSON line per package,
@@ -283,7 +283,8 @@ def _add_restore_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="replace existing files that differ from the bundle (default: keep them)",
+        help="replace existing files that differ from the bundle (default: keep them); "
+        "the old ones are moved to a WinMigrate-Replaced folder",
     )
     parser.add_argument(
         "--item",
@@ -292,12 +293,27 @@ def _add_restore_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="ID",
         help="restore only this item id (repeatable)",
     )
-    parser.add_argument(
+    settings = parser.add_mutually_exclusive_group()
+    settings.add_argument(
+        "--apply-settings",
+        dest="apply_settings",
+        action="store_true",
+        default=None,
+        help="put the settings back even when restoring into a folder that is not "
+        "your profile (they always go to your own account)",
+    )
+    settings.add_argument(
         "--no-apply-settings",
         dest="apply_settings",
         action="store_false",
-        help="do not re-add Wi-Fi networks, printers, mapped drives or environment "
-        "variables; list them for you to do by hand instead",
+        help="files only: do not touch Wi-Fi networks, printers, mapped drives, "
+        "environment variables, login programs, the taskbar or Windows preferences",
+    )
+    parser.add_argument(
+        "--salvage",
+        action="store_true",
+        help="restore what can still be read from a damaged backup; the files that "
+        "cannot be are listed at the end",
     )
     parser.add_argument(
         "--no-space-check",
@@ -910,6 +926,8 @@ def cmd_verify(args: argparse.Namespace, console: Console) -> int:
 def cmd_restore(args: argparse.Namespace, console: Console) -> int:
     require_windows(allow_override=args.destination is not None or _override_allowed())
 
+    apply_settings = _apply_settings_wanted(args, console)
+
     def put_back(passphrase: str):
         options = RestoreOptions(
             bundle=args.bundle,
@@ -918,8 +936,9 @@ def cmd_restore(args: argparse.Namespace, console: Console) -> int:
             dry_run=args.dry_run,
             overwrite=args.overwrite,
             items=tuple(args.item),
-            apply_settings=getattr(args, "apply_settings", True),
+            apply_settings=apply_settings,
             space_check=getattr(args, "space_check", True),
+            salvage=getattr(args, "salvage", False),
         )
         with console.status("[cyan]restoring…"):
             return restore_mod.restore(options)
@@ -942,6 +961,25 @@ def cmd_restore(args: argparse.Namespace, console: Console) -> int:
     report.render_restore_report(restore_report, console, dry_run=args.dry_run)
     _say_default_apps(restore_report, console)
     return 0 if restore_report.ok else 3
+
+
+def _apply_settings_wanted(args: argparse.Namespace, console: Console) -> bool:
+    """Whether to put settings back, when the command did not say.
+
+    Settings go into this account's registry wherever the files go. Unpacking
+    a backup into a folder to look at it changed the wallpaper, the taskbar and
+    the login programs of whoever looked.
+    """
+    wanted = getattr(args, "apply_settings", None)
+    if wanted is not None:
+        return wanted
+    if args.destination is None or restore_mod.is_profile(args.destination):
+        return True
+    console.print(
+        f"[dim]{args.destination} is not a user profile, so only files are restored. "
+        "Add --apply-settings to put the settings back into your account too.[/dim]"
+    )
+    return False
 
 
 def _say_default_apps(restore_report, console: Console) -> None:
@@ -977,85 +1015,44 @@ def cmd_presets(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
-def _put_back_taskbar(directory: Path, console: Console) -> None:
-    """Set the taskbar again now that its programs are installed.
+def _settle_after_install(directory: Path, console: Console) -> None:
+    """What the restore asked too early: see :mod:`winmigrate.afterinstall`.
 
-    The restore kept the pinned shortcuts and the pin list beside the install
-    files for this; see apply.keep_taskbar_for_later. Not from the window's
-    elevated helper, which may be another account: the window does it.
+    Each answer is named on its own line, as it is in the restore report,
+    because a login program is a command Windows will execute at every login.
+    Not from the window's elevated helper, which may be another account: the
+    window does it itself.
     """
-    from . import apply as apply_mod
-    from . import restore as restore_mod
-
-    stash = directory / apply_mod.TASKBAR_STASH
-    if not stash.is_dir():
-        return
-    results = apply_mod.repin_taskbar(
-        stash, restore_mod.settings_environment(directory.parent)
-    )
-    if results:
-        console.print("\n[bold]Taskbar[/bold]")
-    for result in results:
-        mark = {"applied": "[green]set[/green]", "skipped": "[dim]left[/dim]"}.get(
-            result.outcome.value, f"[red]{result.outcome.value}[/red]"
-        )
-        detail = f" -- {result.detail}" if result.detail else ""
-        console.print(f"  {mark}  {result.name}{detail}")
-
-
-def _put_back_windhawk(directory: Path, console: Console) -> None:
-    """Hand the Windhawk backup to Windhawk, now that it is installed."""
-    from . import apply as apply_mod
-    from . import restore as restore_mod
-
-    archive = apply_mod.windhawk_archive(directory)
-    if archive is None:
-        return
-    with console.status("[cyan]putting your Windhawk mods back…"):
-        result = apply_mod.apply_windhawk(
-            archive, env=restore_mod.settings_environment(directory.parent)
-        )
-    mark = {"applied": "[green]✓[/green]", "skipped": "[yellow]–[/yellow]"}.get(
-        result.outcome.value, "[red]✗[/red]"
-    )
-    console.print(f"\n[bold]Windhawk[/bold]\n  {mark}  {result.name}: {result.detail}")
-
-
-def _put_back_login_programs(directory: Path, console: Console) -> None:
-    """Re-add the login programs whose programs this install just brought.
-
-    The restore wrote them before anything was installed and skipped every one
-    as a program this machine does not have; the window asks again after its
-    own install, and this is the same second question for the command line.
-    Each is named on its own line, as it is in the restore report, because a
-    Run entry is a command Windows will execute at every login.
-    """
+    from . import afterinstall
     from . import apply as apply_mod
     from . import reinstall as reinstall_mod
     from . import restore as restore_mod
 
     # The install folder sits in the profile it was restored into, so its
-    # parent names whose login programs these are -- which is not the account
+    # parent names whose settings these are -- which is not the account
     # running this when it was started with an administrator's password.
     env = restore_mod.settings_environment(directory.parent)
-    results = []
-    record = _read_json_record(directory / reinstall_mod.STARTUP_FILE, console)
-    if record is not None:
-        results.extend(apply_mod.apply_startup(record, env))
-    # The on/off switches again: packaged apps this install brought, and any
-    # program an installer switched back on.
-    choices = _read_json_record(directory / reinstall_mod.STARTUP_CHOICES_FILE, console)
-    if choices is not None:
-        results.extend(apply_mod.apply_startup_choices(choices, env))
-    if not results:
-        return
-    console.print("\n[bold]Programs that start when you log in[/bold]")
-    for result in results:
-        mark = {"applied": "[green]put back[/green]", "skipped": "[dim]left out[/dim]"}.get(
-            result.outcome.value, f"[red]{result.outcome.value}[/red]"
+    # The restore's own answers are not here, so everything counts as still to
+    # be asked.
+    pending = [apply_mod.Result("env", "Path entry", apply_mod.Outcome.SKIPPED)]
+    record = _read_json_record(directory / reinstall_mod.STARTUP_FILE, console) or {}
+    for name in record.get("entries") or {}:
+        pending.append(apply_mod.Result("startup", str(name), apply_mod.Outcome.SKIPPED))
+    if (directory / reinstall_mod.STARTUP_CHOICES_FILE).is_file():
+        pending.append(apply_mod.Result("startup_switch", "", apply_mod.Outcome.SKIPPED))
+    with console.status("[cyan]finishing up…") as status:
+        results = afterinstall.settle(
+            directory, directory.parent, env, pending,
+            on_step=lambda title: status.update(f"[cyan]putting back {title}…"),
         )
-        detail = f" -- {result.detail}" if result.detail else ""
-        console.print(f"  {mark}  {result.name}{detail}")
+    shown = []
+    for result in results:
+        if result in pending:
+            if result.kind != "startup":
+                continue  # the question, with nothing to say in answer
+            result.detail = "its program is not on this machine"
+        shown.append(result)
+    report.render_applied_settings(shown, console)
 
 
 def _read_json_record(path: Path, console: Console) -> dict | None:
@@ -1118,10 +1115,12 @@ def _install_apps(
     # In the console rather than captured: winget's own progress is what
     # somebody watching this window wants to see, and an installer that leaves
     # a program running cannot then hold a pipe open and stall the rest.
-    results = reinstall_mod.install_packages(
-        wanted, runner=process_mod.run_visible, flags=reinstall_mod.install_flags(),
-        on_start=started, on_result=finished,
-    )
+    with keepawake.KeepAwake("install"):
+        results = reinstall_mod.install_packages(
+            wanted, runner=process_mod.run_visible, flags=reinstall_mod.install_flags(),
+            on_start=started, on_result=finished, folder=import_file.parent,
+            as_user=reinstall_mod.user_runner(import_file.parent),
+        )
     counts = reinstall_mod.tally(results)
     # Whatever is not one of the two good answers, however it went wrong, and
     # any that were never reached.
@@ -1210,9 +1209,7 @@ def cmd_reinstall(args: argparse.Namespace, console: Console) -> int:
             # administrator password, and login programs belong to the person
             # whose machine this is. The window puts them back itself.
             if args.results is None:
-                _put_back_login_programs(directory, console)
-                _put_back_taskbar(directory, console)
-                _put_back_windhawk(directory, console)
+                _settle_after_install(directory, console)
 
     if args.office is not None:
         if artifacts.office_configuration is None:

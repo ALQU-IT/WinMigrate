@@ -60,6 +60,10 @@ START_LAYOUT = (
     "start2.bin",
 )
 
+#: What a restore calls the old machine's copy until it is known whether this
+#: Windows can use it. The one that is here is not touched before that.
+START_LAYOUT_STAGED = "start2.bin.from-old-pc"
+
 #: Taskband values worth carrying. The rest of that key is state Explorer
 #: rewrites for itself.
 TASKBAND_VALUES = ("Favorites", "FavoritesResolve", "FavoritesChanges", "FavoritesVersion")
