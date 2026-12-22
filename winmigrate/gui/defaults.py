@@ -100,11 +100,15 @@ def proposed_drive(needed_bytes: int = 0, lister=None) -> Path:
     program = program_drive()
     if not _is_system_drive(program):
         return program
+    from ..capture import destination_problem  # noqa: PLC0415
+
     best: tuple[int, Path] | None = None
     for drive in removable_drives(lister):
         free = _free_space(drive)
         if free < max(needed_bytes, MINIMUM_STICK_BYTES):
             continue
+        if destination_problem(drive, needed_bytes):
+            continue  # room enough, and formatted so that no file may use it
         if best is None or free > best[0]:
             best = (free, drive)
     return best[1] if best else program

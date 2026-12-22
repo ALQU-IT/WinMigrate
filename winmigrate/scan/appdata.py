@@ -82,7 +82,8 @@ LOCATIONS: tuple[AppLocation, ...] = (
         why=(
             "Every message, folder, address book and account setting. Thunderbird "
             "keeps the whole mailbox here, so this is the mail itself and not a "
-            "pointer to it."
+            "pointer to it. Saved mail passwords are not copied; Thunderbird "
+            "asks for each of them once on the new machine."
         ),
         needs_program="Thunderbird",
     ),

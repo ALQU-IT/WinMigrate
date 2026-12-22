@@ -32,7 +32,6 @@ import configparser
 import json
 import logging
 import os
-import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -48,7 +47,7 @@ from ..models import (
     Severity,
 )
 from ..platform_win import HKCU, HKLM, Environment
-from ..util import process
+from ..util import process, staging
 
 log = logging.getLogger(__name__)
 
@@ -186,7 +185,7 @@ def scan_windhawk(env: Environment, runner=process.run, out_dir: Path | None = N
         return _scan_legacy(env, install, out_dir)
     if not env.is_windows and runner is process.run:
         return [], []  # a fixture never runs a real program
-    out_dir = out_dir or Path(tempfile.mkdtemp(prefix="winmigrate-windhawk-"))
+    out_dir = out_dir or staging.folder("winmigrate-windhawk-")
     out = out_dir / ARCHIVE_NAME
     result = runner(export_command(install, out), timeout=EXPORT_TIMEOUT)
     if not result.ok or not out.is_file():
@@ -262,7 +261,7 @@ def _scan_legacy(env: Environment, install: WindhawkInstall, out_dir: Path | Non
     mods = mod_names(tree)
     if not mods:
         return [], []
-    out_dir = out_dir or Path(tempfile.mkdtemp(prefix="winmigrate-windhawk-"))
+    out_dir = out_dir or staging.folder("winmigrate-windhawk-")
     out = out_dir / LEGACY_ARCHIVE_NAME
     total = 0
     count = 0

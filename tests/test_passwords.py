@@ -236,6 +236,10 @@ def test_each_browser_lands_on_the_page_that_has_the_export_control():
         if key == "firefox":
             assert page == "about:logins"
             continue
+        if key in ("opera", "opera_gx"):
+            # Opera has the export on the list itself, under the three dots.
+            assert page == "opera://password-manager/passwords"
+            continue
         assert page.endswith(endings), (
             f"{key} points at {page}, which is not where the export control is"
         )

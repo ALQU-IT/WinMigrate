@@ -78,6 +78,7 @@ Useful flags:
 | `--fast` | Do not measure the size of what is being skipped |
 | `--all-app-settings` | Also take the program settings the scan only offers (see [Program settings](#program-settings)) |
 | `--exclude PATTERN` / `--include PATTERN` | Adjust the exclusion rules (repeatable) |
+| `--add-folder PATH` | Also take this folder or file, from any drive (repeatable) |
 | `--exclude-preset NAME` | Apply a named preset, e.g. `device-backups`, `vm-images` (see `winmigrate presets`) |
 | `--overwrite` | Replace a backup already at the output path (refused by default) |
 | `--log-file PATH` | Write a detailed log |
