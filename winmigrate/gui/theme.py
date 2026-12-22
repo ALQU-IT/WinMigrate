@@ -369,6 +369,9 @@ def apply(style, family: str, palette: Palette = LIGHT, scale: float = 1.0) -> N
     # does nothing and leaves the default in place.
     def indicator(name: str, background: str, size: int) -> None:
         empty = glass.blend(background, palette.ink, 0.07)
+        # Strong enough to find: the separators' colour, which this was, left
+        # the choice not taken as a dark dot on a dark page.
+        rim = glass.blend(background, palette.ink, 0.5)
         style.configure(
             name, background=background, foreground=palette.ink,
             font=(family, size), padding=px(2, 6), focuscolor=palette.accent,
@@ -377,8 +380,8 @@ def apply(style, family: str, palette: Palette = LIGHT, scale: float = 1.0) -> N
             indicatorforeground=palette.accent_ink,
             indicatorsize=px(12),
             indicatormargin=px(0, 0, 8, 0),
-            upperbordercolor=palette.rule,
-            lowerbordercolor=palette.rule,
+            upperbordercolor=rim,
+            lowerbordercolor=rim,
         )
         style.map(
             name,
@@ -751,7 +754,7 @@ def tick_boxes(style, tk, palette: Palette, scale: float = 1.0) -> bool:
             hover = glass.blend(behind, palette.accent, 0.12)
             dimmed_accent = glass.blend(behind, palette.accent, 0.35)
             faces = {
-                "off": dict(face=empty, rim=glass.blend(behind, palette.ink, 0.35)),
+                "off": dict(face=empty, rim=glass.blend(behind, palette.ink, 0.5)),
                 "hover": dict(face=hover, rim=palette.accent),
                 "on": dict(face=palette.accent, rim=palette.accent, mark=palette.accent_ink),
                 "offDisabled": dict(face=behind, rim=glass.blend(behind, palette.ink, 0.15)),
