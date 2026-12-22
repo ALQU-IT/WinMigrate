@@ -438,7 +438,8 @@ def _note_unclaimed_cloud(item: Item, name: str, result: ScanResult) -> None:
     )
     result.add_note(
         Severity.WARNING,
-        f"{name} looks like a cloud folder but is not registered as one",
+        f"{name} looks like a cloud folder, but no signed-in program looks after "
+        "it, so all of it is in the backup",
         "Captured in full rather than skipped. See the item's note.",
     )
 

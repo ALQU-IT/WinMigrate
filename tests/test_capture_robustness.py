@@ -272,6 +272,7 @@ class _Scan:
 def windows_vss(monkeypatch):
     removed: list[str] = []
     monkeypatch.setattr(vss, "is_windows", lambda: True)
+    monkeypatch.setattr(vss, "_is_fixed_drive", lambda volume: True)
     monkeypatch.setattr(vss, "usable_for", lambda shadow, probe: True)
     monkeypatch.setattr(vss, "create", lambda volume, cancel=None: _Shadow(volume, removed))
     return removed

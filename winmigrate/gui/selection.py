@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..models import Action, Item, Kind, ScanResult, Severity, SkipReason
+from ..models import Action, Item, Kind, ScanResult, SkipReason
 
 #: Kinds the user is offered a choice about. RECORD and REPORT items carry the
 #: report itself -- printers, the software inventory, the sync-root
@@ -45,8 +45,6 @@ class Row:
     selected: bool
     #: Why it cannot be chosen, when it cannot.
     reason: str = ""
-    #: A warning the scan attached to it, worth reading before choosing.
-    note: str = ""
 
 
 #: Left out, and the person can still say otherwise: only offered, or unticked
@@ -74,9 +72,6 @@ def rows_for(scan: ScanResult) -> list[Row]:
                 selectable=capturable or offered,
                 selected=capturable,
                 reason="" if capturable else _reason(item),
-                note=next(
-                    (note.message for note in item.notes if note.severity is Severity.WARNING), ""
-                ),
             )
         )
     return rows

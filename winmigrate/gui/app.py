@@ -2311,7 +2311,7 @@ class WinMigrateWizard:
             if row.selectable:
                 mark = TICKED if row.item_id in self.data.selected else UNTICKED
                 # An offered row says why it is not ticked yet.
-                note = row.reason or ("encrypted only" if row.secret else row.note)
+                note = row.reason or ("encrypted only" if row.secret else "")
                 tags = ("secret",) if row.secret else ()
             else:
                 mark, note, tags = BLOCKED, row.reason, ("blocked",)
