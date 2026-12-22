@@ -30,6 +30,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
+from winmigrate.util import process  # noqa: E402 -- needs the line above
+
 PASSPHRASE = "made-up passphrase"
 #: No inventory, no cloud folders, no settings: only the made-up files.
 PLAIN = ["--no-software", "--no-passwords", "--yes"]
@@ -75,9 +77,9 @@ class Check:
         command = [str(self.cli), *map(str, arguments)]
         done = subprocess.run(
             command, capture_output=True, timeout=timeout, check=False,
-            stdin=subprocess.DEVNULL, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            stdin=subprocess.DEVNULL,
         )
-        said = (done.stdout + done.stderr).decode("utf-8", errors="replace")
+        said = process.decode(done.stdout) + process.decode(done.stderr)
         if expect is not None and done.returncode != expect:
             raise AssertionError(f"{command} ended with {done.returncode}, not {expect}:\n{said}")
         return said
@@ -111,7 +113,7 @@ class Check:
         locked.write_bytes(b"held open by another program" * 1000)
         log = self.work / "locked.log"
         with _held_open(locked):
-            self.run("--log-file", log, "capture", "--profile-root", root,
+            self.run("capture", "--log-file", log, "--profile-root", root,
                      "-o", self.bundle, "--passphrase-file", self.passphrase, *PLAIN)
         if "shadow copy ready" not in log.read_text(encoding="utf-8", errors="replace"):
             raise AssertionError("the log does not say the shadow copy was ready")
@@ -137,7 +139,7 @@ class Check:
             (extra / "elsewhere.txt").write_text("on the other drive", encoding="utf-8")
             log = self.work / "two-drives.log"
             bundle = self.work / "two-drives.dat"
-            self.run("--log-file", log, "capture", "--profile-root", self.profile("two"),
+            self.run("capture", "--log-file", log, "--profile-root", self.profile("two"),
                      "--add-folder", extra, "-o", bundle,
                      "--passphrase-file", self.passphrase, *PLAIN)
             ready = log.read_text(encoding="utf-8", errors="replace").count("shadow copy ready")
@@ -268,7 +270,7 @@ class Check:
              str(HERE / "check_window.ps1"), "-Folder", str(self.exes), *switches],
             capture_output=True, timeout=300, check=False, stdin=subprocess.DEVNULL,
         )
-        said = (done.stdout + done.stderr).decode("utf-8", errors="replace")
+        said = process.decode(done.stdout) + process.decode(done.stderr)
         if done.returncode != 0:
             raise AssertionError(said)
         wanted = ("rights  ", "display:", "the window", "helper")
@@ -329,6 +331,7 @@ def main() -> int:
     options = parser.parse_args()
     if sys.platform != "win32" or not ctypes.windll.shell32.IsUserAnAdmin():
         parser.error("run check_on_pc.ps1, which starts this as administrator")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     work = options.work.resolve()
     work.mkdir(parents=True)  # refuses a folder that already exists
     # WinMigrate tidies its own old folders out of the temporary folder. Those
