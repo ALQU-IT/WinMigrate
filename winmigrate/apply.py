@@ -24,6 +24,7 @@ Every one of these follows the same rules:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -1748,3 +1749,65 @@ def _apply_windhawk_files(archive: Path, install, env, runner) -> Result:
         "app", "Windhawk mods", Outcome.APPLIED,
         f"{mods} mod(s) put back with their settings; Windhawk was restarted",
     )
+
+
+# --- program settings kept in the registry -----------------------------------
+def apply_app_registry(path: Path, env=None) -> Result:
+    """Write one vendor's registry settings back, value by value.
+
+    The file comes out of a bundle, so it is checked as it is read: only under
+    ``HKCU\\Software\\<vendor>``, only a vendor the scan could have carried,
+    only key and value names that are not secrets, and only the six value
+    types. Values already on this machine are overwritten -- the point is the
+    old machine's settings -- and nothing is ever deleted.
+    """
+    from .scan import appregistry as reg  # noqa: PLC0415
+
+    if env is None:  # pragma: no cover -- the live path
+        from .platform_win import Environment  # noqa: PLC0415
+
+        env = Environment.live()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return Result("app", path.stem, Outcome.FAILED, f"could not read it: {exc}")
+    vendor = str(payload.get("vendor") or "") if isinstance(payload, dict) else ""
+    keys = payload.get("keys") if isinstance(payload, dict) else None
+    name = f"{vendor or path.stem} settings (registry)"
+    if payload.get("format") != reg.FORMAT or not isinstance(keys, dict):
+        return Result("app", name, Outcome.SKIPPED, "not a file this version can read")
+    if not reg.vendor_allowed(vendor):
+        return Result("app", name, Outcome.SKIPPED, "not a key WinMigrate writes")
+    root = f"{reg.SOFTWARE}\\{vendor}"
+    written = failed = 0
+    for relative, entries in sorted(keys.items()):
+        if not isinstance(relative, str) or not reg.key_allowed(relative):
+            continue
+        if not isinstance(entries, dict):
+            continue
+        key = f"{root}\\{relative}" if relative else root
+        for value_name, typed in entries.items():
+            if not isinstance(value_name, str) or reg.SECRET_NAME.search(value_name):
+                continue
+            if not isinstance(typed, list) or len(typed) != 2:
+                continue
+            value = reg.decode(str(typed[0]), typed[1])
+            if value is None:
+                continue
+            try:
+                ok = env.write_registry_typed("HKCU", key, value_name, str(typed[0]), value)
+            except Exception:  # noqa: BLE001 -- one value must not cost the rest
+                log.debug("could not write %s\\%s", key, value_name, exc_info=True)
+                ok = False
+            if ok:
+                written += 1
+            else:
+                failed += 1
+    if not written:
+        if failed:
+            return Result("app", name, Outcome.FAILED, "none of the values could be written")
+        return Result("app", name, Outcome.SKIPPED, "nothing in it to write")
+    detail = f"{written} value(s) written"
+    if failed:
+        detail += f"; {failed} could not be"
+    return Result("app", name, Outcome.APPLIED, detail)

@@ -36,6 +36,8 @@ SKIP_LABEL = {
     SkipReason.NOT_PRESENT: "not present",
     SkipReason.REPARSE_POINT: "junction",
     SkipReason.FILES_ONLY_MODE: "files-only mode",
+    SkipReason.DESELECTED: "unticked",
+    SkipReason.OPTIONAL: "optional",
 }
 
 

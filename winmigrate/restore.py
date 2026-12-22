@@ -586,6 +586,7 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
         ) or apply_mod.windhawk_archive(destination / "WinMigrate-Reinstall")
         if windhawk is not None:
             report.applied.append(apply_mod.apply_windhawk(windhawk, env=env))
+        report.applied.extend(_apply_app_registry(manifest, destination, wanted, env))
         if "settings:wallpaper" in records:
             report.applied.extend(
                 apply_mod.apply_wallpaper(
@@ -624,6 +625,32 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
                 "They are listed in the report; each can be done by hand.",
             )
         )
+
+
+def _apply_app_registry(
+    manifest: dict[str, Any], destination: Path, wanted: tuple[str, ...], env
+) -> list:
+    """Write back each program's registry settings that this restore put on disk."""
+    from . import apply as apply_mod  # noqa: PLC0415
+    from .scan import appregistry  # noqa: PLC0415
+
+    results = []
+    for item in manifest.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id", ""))
+        if not item_id.startswith(appregistry.ID_PREFIX) or item.get("action") != "capture":
+            continue
+        if wanted and item_id not in wanted:
+            continue
+        archive = str(item.get("archive_path") or "")
+        if not archive.startswith(appregistry.ARCHIVE_PREFIX + "/"):
+            continue
+        path = _target_for(archive, destination)
+        if path is None or not path.is_file():
+            continue
+        results.append(apply_mod.apply_app_registry(path, env=env))
+    return results
 
 
 def settings_environment(destination: Path):

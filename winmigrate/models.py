@@ -92,6 +92,10 @@ class SkipReason(str, Enum):
     NOT_PRESENT = "not_present"
     FILES_ONLY_MODE = "files_only_mode"  # secret excluded by --files-only
     DESELECTED = "deselected"            # the user unticked it in the GUI
+    #: Found and offered, but left out unless somebody chooses it: an app
+    #: folder that matched no installed program, or one too large to take
+    #: without asking. The GUI shows it unticked; --all-app-settings takes it.
+    OPTIONAL = "optional"
 
 
 class Severity(str, Enum):

@@ -316,6 +316,12 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         help="keep node_modules, build output and similar regenerable directories",
     )
     parser.add_argument(
+        "--all-app-settings",
+        action="store_true",
+        help="also take the program settings the scan only offers: AppData folders "
+        "and registry keys that match no installed program, or are unusually large",
+    )
+    parser.add_argument(
         "--files-only",
         action="store_true",
         help="exclude all credential material from the plan",
@@ -422,6 +428,9 @@ def _config_from_args(args: argparse.Namespace) -> ScanConfig:
     config.include_software = args.include_software and config.include_software
     config.include_wifi = getattr(args, "include_wifi", False) or config.include_wifi
     config.include_notepad = getattr(args, "include_notepad", True) and config.include_notepad
+    config.all_app_settings = (
+        getattr(args, "all_app_settings", False) or config.all_app_settings
+    )
     preset_names = list(getattr(args, "exclude_preset", []) or []) + list(
         _config_preset_names(args)
     )
