@@ -205,7 +205,7 @@ class Check:
                  "--passphrase-file", self.passphrase, *PLAIN)
         time.sleep(3)  # so that a creation date of "now" would be a different one
         said = self.run("restore", bundle, "-d", out, "--passphrase-file", self.passphrase)
-        if "files" not in said.lower():
+        if "only files are restored" not in " ".join(said.split()):
             raise AssertionError(f"it does not say that only files are restored:\n{said}")
         back = next(out.rglob("hidden.txt"))
         now = back.stat()
