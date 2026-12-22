@@ -264,6 +264,23 @@ jobs:
         timeout-minutes: 5
         run: ./tools/check_window.ps1 -Folder .\staging
 
+      # The same script that tries a build on somebody's PC, so that it has
+      # been tried itself first.
+      - name: Back up and restore made-up files
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tools/check_on_pc.ps1 -Exes .\staging -Work .\pc-check
+      - name: Keep the picture of the window
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: window
+          path: |
+            pc-check/window.png
+            pc-check/results.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
       - uses: actions/upload-artifact@v7
         with:
           name: WinMigrate-${{ steps.version.outputs.version }}-windows
