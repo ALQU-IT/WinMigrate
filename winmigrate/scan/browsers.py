@@ -57,16 +57,20 @@ class ChromiumBrowser:
     key: str
     title: str
     relative: str  # under %LOCALAPPDATA%, POSIX form
+    #: Under %APPDATA% instead.
+    roaming: bool = False
 
 
 #: The Chromium-family browsers WinMigrate knows, and their User Data location
-#: relative to %LOCALAPPDATA%. Opera's layout differs and is handled separately.
+#: relative to %LOCALAPPDATA%, or to %APPDATA% for Opera.
 CHROMIUM_BROWSERS: tuple[ChromiumBrowser, ...] = (
     ChromiumBrowser("chrome", "Google Chrome", "Google/Chrome/User Data"),
     ChromiumBrowser("edge", "Microsoft Edge", "Microsoft/Edge/User Data"),
     ChromiumBrowser("brave", "Brave", "BraveSoftware/Brave-Browser/User Data"),
     ChromiumBrowser("vivaldi", "Vivaldi", "Vivaldi/User Data"),
     ChromiumBrowser("chromium", "Chromium", "Chromium/User Data"),
+    ChromiumBrowser("opera", "Opera", "Opera Software/Opera Stable", roaming=True),
+    ChromiumBrowser("opera_gx", "Opera GX", "Opera Software/Opera GX Stable", roaming=True),
 )
 
 FIREFOX_RELATIVE = "Mozilla/Firefox"  # under %APPDATA%
@@ -79,12 +83,21 @@ class SignInState:
     signed_in: bool = False
     sync_on: bool = False
     account_email: str | None = None
+    #: False when sync is on and passwords are a part of it left switched off.
+    sync_includes_passwords: bool = True
+
+    @property
+    def passwords_synced(self) -> bool:
+        """Will signing in bring the saved passwords back? Only then is it safe
+        not to ask for an export: a wrong yes here loses every one of them."""
+        return self.sync_on and self.sync_includes_passwords
 
     def to_json(self) -> dict:
         return {
             "signed_in": self.signed_in,
             "sync_on": self.sync_on,
             "account_email": self.account_email,
+            "passwords_synced": self.passwords_synced,
         }
 
 
@@ -122,15 +135,22 @@ def _chromium_profile_dirs(user_data: Path) -> list[Path]:
             continue
         if (entry / "Preferences").is_file():
             profiles.append(entry)
+    if not profiles and (user_data / "Preferences").is_file():
+        # Opera before it had profiles, and Opera GX: the folder is the profile.
+        profiles.append(user_data)
     return profiles
 
 
-def parse_chromium_signin(preferences_text: str) -> SignInState:
+def parse_chromium_signin(preferences_text: str, *, by_account: bool = True) -> SignInState:
     """Read sign-in and sync state from a Chromium ``Preferences`` JSON.
 
     Uses only ``account_info`` (a signed-in account, with its email) and the
     ``sync`` section. It never touches the password store, which is a separate,
     encrypted file this code does not open.
+
+    The ``sync`` section outlives signing out, so on its own it says that sync
+    was on once. ``by_account`` is False for Brave, whose sync joins devices
+    with a code and has no account to look for.
     """
     state = SignInState()
     try:
@@ -150,23 +170,44 @@ def parse_chromium_signin(preferences_text: str) -> SignInState:
                 state.account_email = email
 
     sync = prefs.get("sync")
-    if isinstance(sync, dict):
+    if isinstance(sync, dict) and (state.signed_in or not by_account):
         # Different Chromium versions spell this differently; any truthy
         # completion flag means the user turned sync on at some point.
         for flag in ("has_setup_completed", "requested", "initial_sync_done"):
             if sync.get(flag):
                 state.sync_on = True
                 break
+        state.sync_includes_passwords = _sync_has_passwords(sync, by_account)
     return state
 
 
+def _sync_has_passwords(sync: dict, by_account: bool) -> bool:
+    """Are passwords among the things this profile syncs?
+
+    "Sync everything" is the default and written down only once changed. After
+    that each kind has a switch of its own, off unless it says otherwise. Newer
+    versions keep the switches per account instead.
+    """
+    everything = sync.get("keep_everything_synced", by_account)
+    if not everything and sync.get("passwords") is not True:
+        return False
+    accounts = sync.get("selected_types_per_account")
+    for chosen in accounts.values() if isinstance(accounts, dict) else ():
+        if isinstance(chosen, dict) and False in (
+            chosen.get("passwords"), chosen.get("sync.passwords")
+        ):
+            return False
+    return True
+
+
 def detect_chromium(env: Environment, browser: ChromiumBrowser) -> list[BrowserProfile]:
-    user_data = env.appdata_local() / Path(browser.relative)
+    base = env.appdata_roaming() if browser.roaming else env.appdata_local()
+    user_data = base / Path(browser.relative)
     if not user_data.is_dir():
         return []
     profiles: list[BrowserProfile] = []
     for profile_dir in _chromium_profile_dirs(user_data):
-        state = _read_chromium_state(profile_dir)
+        state = _read_chromium_state(profile_dir, by_account=browser.key != "brave")
         profiles.append(
             BrowserProfile(
                 browser_key=browser.key,
@@ -180,10 +221,12 @@ def detect_chromium(env: Environment, browser: ChromiumBrowser) -> list[BrowserP
     return profiles
 
 
-def _read_chromium_state(profile_dir: Path) -> SignInState:
+def _read_chromium_state(profile_dir: Path, *, by_account: bool = True) -> SignInState:
     prefs = profile_dir / "Preferences"
     try:
-        return parse_chromium_signin(prefs.read_text(encoding="utf-8", errors="replace"))
+        return parse_chromium_signin(
+            prefs.read_text(encoding="utf-8", errors="replace"), by_account=by_account
+        )
     except OSError:
         return SignInState()
 
@@ -306,6 +349,11 @@ SYNC_USERNAME_PATTERN = re.compile(
 )
 
 
+SYNC_PASSWORDS_OFF_PATTERN = re.compile(
+    r'user_pref\(\s*"services\.sync\.engine\.passwords"\s*,\s*false\s*\)'
+)
+
+
 def parse_firefox_prefs(prefs_js_text: str) -> SignInState:
     """Read Firefox sync state from ``prefs.js`` -- config only.
 
@@ -318,6 +366,7 @@ def parse_firefox_prefs(prefs_js_text: str) -> SignInState:
         state.signed_in = True
         state.sync_on = True
         state.account_email = match.group(1)
+        state.sync_includes_passwords = not SYNC_PASSWORDS_OFF_PATTERN.search(prefs_js_text)
     return state
 
 
@@ -574,6 +623,10 @@ def _profile_item(profile: BrowserProfile, env: Environment, files_only: bool) -
                 f"\\{profile.profile_dir.name} instead; see the follow-up to put it back.",
             )
         )
+    if (profile.profile_dir / "Local State").is_file():
+        # Where the folder is the profile, this file is inside it. It holds
+        # the key to the password store; see ``profile_list``.
+        item.record["exclude"] = ["Local State"]
     if files_only:
         from ..models import Action  # noqa: PLC0415
 
@@ -673,7 +726,7 @@ def _password_followups(profiles: list[BrowserProfile]) -> list[Followup]:
         in_profile = f" in the {profile.display_name} profile" if len(same) > 1 else ""
         account = profile.state.account_email
 
-        if profile.state.sync_on:
+        if profile.state.passwords_synced:
             followups.append(
                 Followup(
                     id=passwords_mod.followup_id(profile.browser_key, suffix),
@@ -698,8 +751,12 @@ def _password_followups(profiles: list[BrowserProfile]) -> list[Followup]:
                     id=passwords_mod.followup_id(profile.browser_key, suffix),
                     title=f"{named}: passwords need exporting from the old machine",
                     why=(
-                        f"{named} sync is "
-                        + ("off" if profile.state.signed_in else "not set up")
+                        f"{named} "
+                        + (
+                            "syncs without its passwords" if profile.state.sync_on
+                            else "sync is off" if profile.state.signed_in
+                            else "sync is not set up"
+                        )
                         + ", so its passwords exist only on the old machine and are not in "
                         "this bundle. WinMigrate does not read the password store; the "
                         "browser's own export does, behind its own Windows Hello prompt. "

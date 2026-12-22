@@ -134,6 +134,11 @@ def walk_unsynced(
             entries = list(os.scandir(pathutil.extended(current)))
         except OSError:
             continue
+        base_prefix = pathutil.relative_posix(current / "x", env.profile_root)[:-1]
+
+        def siblings(entries=entries) -> set[str]:
+            return {entry.name.lower() for entry in entries}
+
         for entry in entries:
             looked += 1
             if deadline is not None and looked % 64 == 0 and time.monotonic() > deadline:
@@ -151,7 +156,10 @@ def walk_unsynced(
             tag = getattr(stat_result, "st_reparse_tag", 0)
             if is_link(attributes, tag):
                 continue  # a junction or link: somewhere else, not this folder
-            if config.is_excluded(pathutil.relative_posix(path, env.profile_root), entry.name):
+            if config.is_excluded(
+                base_prefix + entry.name, entry.name,
+                is_dir=is_dir, siblings=siblings, path=path,
+            ):
                 continue
             if is_dir:
                 stack.append(path)

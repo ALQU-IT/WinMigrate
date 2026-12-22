@@ -33,6 +33,7 @@ from . import capture as capture_mod, compression as compression_mod, keepawake,
 from .config import ScanConfig, config_from_dict, load_config_file
 from .gui import elevate as elevate_mod
 from .util import humanize
+from .util import paths as pathutil
 from .crypto import DecryptionError
 from .errors import ConfigError, WinMigrateError
 from .capture import CaptureOptions
@@ -364,6 +365,13 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         help="additional exclusion pattern (repeatable)",
     )
     parser.add_argument(
+        "--add-folder",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="also take this folder or file, from any drive (repeatable)",
+    )
+    parser.add_argument(
         "--include",
         action="append",
         default=[],
@@ -466,6 +474,8 @@ def _config_from_args(args: argparse.Namespace) -> ScanConfig:
         config.active_presets = tuple(dict.fromkeys(name.strip().lower() for name in preset_names))
     if args.exclude:
         config.extra_excludes = tuple(config.extra_excludes) + tuple(args.exclude)
+    if getattr(args, "add_folder", None):
+        config.extra_folders = tuple(config.extra_folders) + tuple(args.add_folder)
     if args.include:
         config.extra_includes = tuple(config.extra_includes) + tuple(args.include)
     config._exclude_cache = None
@@ -656,7 +666,6 @@ def cmd_capture(args: argparse.Namespace, console: Console) -> int:
 
         capture_report = capture_mod.capture(result, options, config, env, on_progress)
 
-    _shred_password_csvs(shred_after, console)
     report.render_capture_report(capture_report, console)
 
     if getattr(args, "verify", False):
@@ -671,7 +680,18 @@ def cmd_capture(args: argparse.Namespace, console: Console) -> int:
             )
         report.render_verify_report(verify_report, console)
         if not verify_report.ok:
+            if shred_after:
+                console.print(
+                    "[yellow]The password CSV(s) you exported were left where they are: "
+                    "this backup cannot be relied on to hold them.[/yellow]"
+                )
             return 3
+    # Last, and only for what is in the backup: these files are the only copy
+    # of those passwords until the backup has been read back.
+    lost = {pathutil.normalize_key(path) for path, _why in capture_report.failures}
+    _shred_password_csvs(
+        [path for path in shred_after if pathutil.normalize_key(path) not in lost], console
+    )
     # 3, not 0: the bundle is valid and worth keeping, but it is not the whole
     # plan, and a script that moves it to the NAS and wipes the source machine
     # has to be able to tell the difference.

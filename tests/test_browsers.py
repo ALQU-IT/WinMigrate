@@ -706,7 +706,7 @@ def test_a_synced_profile_is_told_the_opposite_and_correctly(tmp_path):
     user_data = _brave(profile, {"Default": "private"})
     (user_data / "Default" / "Preferences").write_text(
         json.dumps({"account_info": [{"email": "a@b.c"}],
-                    "sync": {"has_setup_completed": True}}),
+                    "sync": {"has_setup_completed": True, "passwords": True}}),
         encoding="utf-8",
     )
     env = Environment.fixture(profile, {})

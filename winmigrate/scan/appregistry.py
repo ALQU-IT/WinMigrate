@@ -30,7 +30,6 @@ import base64
 import json
 import logging
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +46,7 @@ from ..models import (
     SkipReason,
 )
 from ..platform_win import HKCU, REGISTRY_KINDS, Environment
+from ..util import staging
 from .appdiscovery import Program, match
 
 log = logging.getLogger(__name__)
@@ -224,7 +224,7 @@ def scan_registry(
         if not keys:
             continue
         slug = _slug(vendor, used)
-        out_dir = out_dir or Path(tempfile.mkdtemp(prefix="winmigrate-registry-"))
+        out_dir = out_dir or staging.folder("winmigrate-registry-")
         path = out_dir / f"{slug}.json"
         payload = {
             "format": FORMAT,

@@ -18,10 +18,14 @@ to PowerShell's WMI interface and can only be exercised on real Windows.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
 from .util import paths as pathutil
@@ -138,7 +142,61 @@ class ShadowCopy:
             log.warning("could not remove shadow copy %s: %s", self.shadow_id, exc)
 
 
-def create(volume: str) -> ShadowCopy:
+@dataclass(slots=True)
+class ShadowSet:
+    """Shadow copies of every drive the plan reads from, used as one.
+
+    A snapshot covers one drive. Documents moved to ``D:`` is an ordinary
+    setup, and so is a wallpaper kept there, so each drive gets its own. A path
+    on a drive without one is handed back as it is and read directly.
+    """
+
+    copies: dict[str, ShadowCopy] = field(default_factory=dict)
+
+    def add(self, volume: str, copy: ShadowCopy) -> None:
+        self.copies[volume.upper()] = copy
+
+    def map(self, path: str | Path) -> str:
+        try:
+            copy = self.copies.get(volume_of(path).upper())
+        except ShadowCopyError:
+            copy = None
+        return copy.map(path) if copy is not None else str(path)
+
+    def remove(self) -> None:
+        for copy in self.copies.values():
+            copy.remove()
+        self.copies.clear()
+
+
+def local_volumes(paths) -> list[str]:
+    """The drives ``paths`` are on, each once, in the order first seen.
+
+    Only fixed drives with a letter: a network folder has no shadow copy this
+    computer could make, and nor has a memory stick.
+    """
+    found: list[str] = []
+    for path in paths:
+        try:
+            volume = volume_of(path).upper()
+        except ShadowCopyError:
+            continue
+        if volume[1:2] == ":" and volume not in found and _is_fixed_drive(volume):
+            found.append(volume)
+    return found
+
+
+def _is_fixed_drive(volume: str) -> bool:
+    """False for a mapped network drive or a stick. True when it cannot be told."""
+    try:
+        import ctypes  # noqa: PLC0415
+
+        return ctypes.windll.kernel32.GetDriveTypeW(volume) in (0, 1, 3)
+    except Exception:  # noqa: BLE001 -- not Windows, or no answer
+        return True
+
+
+def create(volume: str, cancel: threading.Event | None = None) -> ShadowCopy:
     """Create a shadow copy of ``volume``. Raises :class:`ShadowCopyError`."""
     if not is_windows():
         raise ShadowCopyError("shadow copies are a Windows feature")
@@ -147,16 +205,75 @@ def create(volume: str) -> ShadowCopy:
             "creating a shadow copy needs administrator rights; "
             "run the capture from an elevated prompt to include locked files"
         )
-    output = _run_powershell(
-        f'$r = (Get-WmiObject -List Win32_ShadowCopy).Create("{volume}", "ClientAccessible"); '
-        '$r.ReturnValue; $r.ShadowID'
-    )
+    output = _create_snapshot(volume, cancel)
     shadow_id = _parse_shadow_id(output)
     if shadow_id is None:
         raise ShadowCopyError(f"shadow copy creation did not return an id: {output.strip()!r}")
-    device = _device_for(shadow_id)
+    try:
+        device = _device_for(shadow_id)
+    except ShadowCopyError:
+        ShadowCopy(volume=volume, shadow_id=shadow_id, device="").remove()
+        raise
     log.info("shadow copy created for %s: %s", volume, device)
     return ShadowCopy(volume=volume, shadow_id=shadow_id, device=device)
+
+
+def _create_snapshot(volume: str, cancel: threading.Event | None) -> str:
+    """Run the creation, and stop waiting when told to or when it takes too long.
+
+    Windows cannot be interrupted half way through making a snapshot, and
+    killing the PowerShell that asked for it leaves one behind with nobody who
+    knows its name. So it is left to finish by itself, and a marker file tells
+    it that nobody wants the result any more: it then deletes what it made.
+    """
+    handle, marker = tempfile.mkstemp(prefix="winmigrate-vss-")
+    os.close(handle)
+    os.unlink(marker)
+    quoted = marker.replace("'", "''")
+    script = (
+        f'$r = (Get-WmiObject -List Win32_ShadowCopy).Create("{volume}", "ClientAccessible"); '
+        f"if (Test-Path -LiteralPath '{quoted}') {{ "
+        '$id = $r.ShadowID; '
+        '(Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $id }).Delete(); '
+        f"Remove-Item -LiteralPath '{quoted}' }} "
+        "else { $r.ReturnValue; $r.ShadowID }"
+    )
+    try:
+        child = subprocess.Popen(  # noqa: S603 -- fixed executable, no shell
+            _powershell_command(script),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=process.no_window_flags(),
+        )
+    except OSError as exc:
+        raise ShadowCopyError(f"powershell could not be started: {exc}") from exc
+
+    deadline = time.monotonic() + SNAPSHOT_TIMEOUT_SECONDS
+    while True:
+        try:
+            stdout, stderr = child.communicate(timeout=0.25)
+            break
+        except subprocess.TimeoutExpired:
+            stopped = cancel is not None and cancel.is_set()
+            if not stopped and time.monotonic() < deadline:
+                continue
+            _leave_marker(marker)
+            raise ShadowCopyError(
+                "the backup was stopped" if stopped else
+                f"Windows did not finish within {SNAPSHOT_TIMEOUT_SECONDS} seconds"
+            ) from None
+    if child.returncode != 0:
+        raise ShadowCopyError(f"powershell failed ({child.returncode}): {_text(stderr).strip()}")
+    return _text(stdout)
+
+
+def _leave_marker(marker: str) -> None:
+    try:
+        with open(marker, "w", encoding="ascii"):
+            pass
+    except OSError as exc:
+        log.warning("could not call off the shadow copy: %s", exc)
 
 
 def usable_for(shadow: ShadowCopy, probe: str | Path) -> bool:
@@ -206,26 +323,48 @@ def _parse_shadow_id(output: str) -> str | None:
     return match.group(0) if match else None
 
 
+def _powershell_command(script: str) -> list[str]:
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ]
+
+
+def _text(data: bytes | None) -> str:
+    """What PowerShell printed, whatever code page it printed it in.
+
+    Everything read out of it is plain ASCII -- a number, a GUID, a device
+    path. The rest is a message in the user's language, in a code page this
+    process does not necessarily share, and one accented letter in it must not
+    be what stops a backup.
+    """
+    return (data or b"").decode("utf-8", errors="replace")
+
+
 def _run_powershell(script: str) -> str:
-    completed = subprocess.run(  # noqa: S603 -- fixed executable, no shell
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=SNAPSHOT_TIMEOUT_SECONDS,
-        check=False,
-        # No console window flashing up over the wizard; see process.no_window_flags.
-        creationflags=process.no_window_flags(),
-    )
+    """Run a script. Every way it can fail is a :class:`ShadowCopyError`."""
+    try:
+        completed = subprocess.run(  # noqa: S603 -- fixed executable, no shell
+            _powershell_command(script),
+            capture_output=True,
+            timeout=SNAPSHOT_TIMEOUT_SECONDS,
+            check=False,
+            # No console window flashing up over the wizard; see process.no_window_flags.
+            creationflags=process.no_window_flags(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ShadowCopyError(
+            f"Windows did not answer within {SNAPSHOT_TIMEOUT_SECONDS} seconds"
+        ) from exc
+    except OSError as exc:
+        raise ShadowCopyError(f"powershell could not be run: {exc}") from exc
     if completed.returncode != 0:
         raise ShadowCopyError(
-            f"powershell failed ({completed.returncode}): {completed.stderr.strip()}"
+            f"powershell failed ({completed.returncode}): {_text(completed.stderr).strip()}"
         )
-    return completed.stdout
+    return _text(completed.stdout)

@@ -3287,3 +3287,49 @@ def test_the_jobs_after_an_install_do_not_run_on_the_windows_own_thread(
     wizard._show(Step.INSTALLING)
     assert pump(wizard, until=("installed", "install-failed")) == "installed"
     assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+def test_an_export_survives_a_backup_that_did_not_check_out(
+    monkeypatch, profile: Path, tmp_path: Path
+):
+    """It is the only copy of those passwords until the backup is known good."""
+    from winmigrate import verify as verify_mod
+
+    wizard, export = staged_export(monkeypatch, profile, tmp_path)
+
+    def broken(*_args, **_kwargs):
+        raise OSError("the drive went away")
+
+    monkeypatch.setattr(verify_mod, "verify", broken)
+    wizard.verify_after.set(True)
+    capture_to(wizard, tmp_path / "out.dat")
+    assert export.is_file()
+    assert any("left where they are" in line for line in wizard.shred_results)
+
+
+def test_a_folder_from_another_drive_can_be_added_while_choosing(
+    monkeypatch, profile: Path, tmp_path: Path
+):
+    photos = tmp_path / "drive" / "Photos"
+    photos.mkdir(parents=True)
+    (photos / "p.jpg").write_bytes(b"x" * 50)
+    wizard, _ = open_window(monkeypatch, {"profile_root": str(profile)})
+    wizard._show(Step.SCANNING)
+    assert pump(wizard) == "scanned"
+    monkeypatch.setattr(sys.modules["tkinter.filedialog"], "askdirectory", lambda **_: str(photos))
+    wizard._pick_extra_folder()
+    assert pump(wizard, ("folder-added",)) == "folder-added"
+    assert "files:extra:photos" in wizard.data.selected
+    assert any(row.item_id == "files:extra:photos" for row in wizard.data.rows)
+    wizard._pick_extra_folder()
+    assert pump(wizard, ("folder-added",)) == "folder-added"
+    assert "already part of" in wizard.scan_warnings.cget("text")
+
+
+def test_what_the_scan_warned_about_is_on_the_choosing_page(monkeypatch, profile: Path):
+    (profile / "OneDrive").mkdir()
+    (profile / "OneDrive" / "thesis.docx").write_bytes(b"x")
+    wizard, _ = open_window(monkeypatch, {"profile_root": str(profile)})
+    wizard._show(Step.SCANNING)
+    assert pump(wizard) == "scanned"
+    assert "cloud folder" in wizard.scan_warnings.cget("text")

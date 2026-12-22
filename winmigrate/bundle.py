@@ -30,13 +30,15 @@ import json
 import os
 import struct
 import tarfile
+import threading
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
 from . import compression as compression_mod
 from . import crypto
-from .errors import IntegrityError, WinMigrateError
+from .errors import BundleWriteError, CaptureCancelled, IntegrityError, WinMigrateError
 from .manifest import BUNDLE_MAGIC
 from .util import paths as pathutil
 
@@ -44,6 +46,27 @@ log = logging.getLogger(__name__)
 
 HEADER_LENGTH_SIZE = 4
 MAX_HEADER_BYTES = 1024 * 1024
+
+#: A file up to this size is read whole before its tar header is written, so
+#: one that cannot be read is simply left out. Past it the header has to go
+#: first, and a read that fails part way is padded; see ``add_file``.
+READ_AHEAD_BYTES = 8 * 1024 * 1024
+
+#: How much goes into a compressed bundle between full flush points. A reader
+#: getting past a damaged spot can start again at the next one. The stream is
+#: an ordinary gzip stream either way.
+FLUSH_EVERY_BYTES = 4 * 1024 * 1024
+
+#: What the file being written is called until it is finished.
+PART_SUFFIX = ".part"
+
+#: PAX header names for what tar itself has no field for. Readers that do not
+#: know them ignore them.
+PAX_ATTRIBUTES = "WINMIGRATE.attrs"
+PAX_CREATED = "WINMIGRATE.btime"
+
+#: The attributes worth carrying: read-only, hidden, system.
+CARRIED_ATTRIBUTES = 0x1 | 0x2 | 0x4
 
 
 class BundleFormatError(WinMigrateError):
@@ -57,8 +80,13 @@ class _HashingWriter:
         self._stream = stream
         self._digest = hashlib.sha256()
         self.bytes_written = 0
+        #: Set once the bundle is being abandoned: closing the layers above
+        #: still flushes them, and that must not touch the file again.
+        self.discard = False
 
     def write(self, data: bytes) -> int:
+        if self.discard:
+            return len(data)
         self._digest.update(data)
         self.bytes_written += len(data)
         return self._stream.write(data)
@@ -70,6 +98,23 @@ class _HashingWriter:
 
     def hexdigest(self) -> str:
         return self._digest.hexdigest()
+
+
+class _FlushingGzip:
+    """A gzip stream with a full flush point every few megabytes of input."""
+
+    def __init__(self, stream: gzip.GzipFile, every: int = FLUSH_EVERY_BYTES):
+        self._stream = stream
+        self._every = every
+        self._since = 0
+
+    def write(self, data: bytes) -> int:
+        written = self._stream.write(data)
+        self._since += len(data)
+        if self._since >= self._every:
+            self._stream.flush(zlib.Z_FULL_FLUSH)
+            self._since = 0
+        return written
 
 
 class _ExactSizeReader:
@@ -86,10 +131,21 @@ class _ExactSizeReader:
     with NULs and a file that grew is truncated, meaning the stream can never
     desynchronise. ``padded`` records whether that happened, so the capture can
     report the file as caught mid-change rather than pretend it is intact.
+
+    A read that *fails* part way -- a locked region, a bad sector -- would
+    leave the stream just as misaligned, so the rest of the member is padded
+    too and ``error`` keeps the reason. With ``strict`` it is raised instead,
+    for the caller that has not written a header yet.
     """
 
-    def __init__(self, stream: BinaryIO, size: int):
+    def __init__(
+        self, stream: BinaryIO, size: int, *,
+        strict: bool = False, cancel: threading.Event | None = None,
+    ):
         self._stream = stream
+        self._strict = strict
+        self._cancel = cancel
+        self.error: OSError | None = None
         self._remaining = size
         self._digest = hashlib.sha256()
         self.padded = 0
@@ -98,7 +154,16 @@ class _ExactSizeReader:
         if self._remaining <= 0:
             return b""
         wanted = self._remaining if size is None or size < 0 else min(size, self._remaining)
-        data = self._stream.read(wanted)
+        if self._cancel is not None and self._cancel.is_set():
+            raise CaptureCancelled("the backup was stopped")
+        data = b""
+        if self.error is None:
+            try:
+                data = self._stream.read(wanted)
+            except OSError as exc:
+                if self._strict:
+                    raise
+                self.error = exc
         if len(data) < wanted:
             padding = b"\x00" * (wanted - len(data))
             self.padded += len(padding)
@@ -124,6 +189,9 @@ class WriteResult:
     file_digests: dict[str, str] = field(default_factory=dict)
     #: Files that shrank while being read; padded to keep the stream valid.
     changed_while_reading: list[str] = field(default_factory=list)
+    #: archive name -> why, for files a read error cut short. They are in the
+    #: bundle at their declared length, padded, so everything after them reads.
+    damaged: dict[str, str] = field(default_factory=dict)
 
 
 class BundleWriter:
@@ -131,10 +199,19 @@ class BundleWriter:
 
     Used as a context manager; the bundle is only valid once the block exits
     normally, because the terminating AEAD chunk is written on close.
+
+    It is written under a temporary name and takes its real one only when it
+    is complete and on the disk, so a backup already at that name survives
+    until there is a finished one to replace it.
     """
 
-    def __init__(self, path: os.PathLike[str] | str, passphrase: str, header: dict):
+    def __init__(
+        self, path: os.PathLike[str] | str, passphrase: str, header: dict,
+        cancel: threading.Event | None = None,
+    ):
         self.path = Path(os.fspath(path))
+        self.part_path = part_path(self.path)
+        self._cancel = cancel
         self._passphrase = passphrase
         self._header = header
         self.result = WriteResult(path=self.path)
@@ -154,7 +231,20 @@ class BundleWriter:
         header_bytes = json.dumps(self._header, ensure_ascii=False).encode("utf-8")
         header_digest = hashlib.sha256(header_bytes).digest()
 
-        self._file = open(pathutil.extended(self.path), "wb")
+        try:
+            self._file = open(pathutil.extended(self.part_path), "wb")
+        except OSError as exc:
+            raise self._write_error(exc) from exc
+        try:
+            self._start(header_bytes, header_digest, key, nonce_prefix)
+        except BaseException as exc:
+            self._abandon()
+            if isinstance(exc, OSError):
+                raise self._write_error(exc) from exc
+            raise
+        return self
+
+    def _start(self, header_bytes: bytes, header_digest: bytes, key: bytes, nonce_prefix: bytes):
         self._outer_hasher = _HashingWriter(self._file)
         self._outer_hasher.write(BUNDLE_MAGIC)
         self._outer_hasher.write(struct.pack(">I", len(header_bytes)))
@@ -177,9 +267,16 @@ class BundleWriter:
             self._gzip = gzip.GzipFile(
                 fileobj=self._payload_hasher, mode="wb", compresslevel=level, mtime=0
             )
-            stream = self._gzip
-        self._tar = tarfile.open(fileobj=stream, mode="w|")
-        return self
+            stream = _FlushingGzip(self._gzip)
+        self._tar = tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT)
+
+    def _write_error(self, exc: OSError) -> BundleWriteError:
+        reason = exc.strerror or str(exc)
+        return BundleWriteError(
+            f"the backup could not be written to {self.path.parent}: {reason}. "
+            f"Nothing unfinished was left behind. Check that the drive is still "
+            f"connected and has room, or choose another place."
+        )
 
     def add_file(self, source: os.PathLike[str] | str, archive_name: str) -> str:
         """Stream one file in, returning its SHA-256. Long-path safe."""
@@ -188,16 +285,36 @@ class BundleWriter:
         info = tarfile.TarInfo(name=archive_name)
         info.size = stat_result.st_size
         info.mtime = int(stat_result.st_mtime)
+        info.pax_headers = _details(stat_result)
         with open(pathutil.extended(source_path), "rb") as handle:
-            reader = _ExactSizeReader(handle, info.size)
-            self._tar.addfile(info, reader)
+            # Read before the header is written where that is affordable: an
+            # error then costs this file and nothing else, and it is not in
+            # the bundle at all rather than there with a hole in it.
+            ahead = info.size <= READ_AHEAD_BYTES
+            reader = _ExactSizeReader(handle, info.size, strict=ahead, cancel=self._cancel)
+            body: BinaryIO = io.BytesIO(reader.read()) if ahead else reader
+            try:
+                self._tar.addfile(info, body)
+            except OSError as exc:
+                # The reader never raises one from here, so this is the bundle.
+                raise self._write_error(exc) from exc
+            if reader.error is not None:
+                reason = reader.error.strerror or str(reader.error)
+                log.warning("%s could only be read in part: %s", source_path, reason)
+                self.result.damaged[archive_name] = reason
+                digest = reader.hexdigest()
+                self.result.file_digests[archive_name] = digest
+                return digest
             # One byte past the declared size: present means the file grew
             # while it was being read, so what is in the bundle is the start of
             # it and not the whole. The shrinking case was already reported and
             # this one was not -- a log that is being appended to is the usual
             # example, and silently keeping its first half is worse than saying
             # so, because the digest matches and nothing looks wrong.
-            grew = bool(handle.read(1))
+            try:
+                grew = bool(handle.read(1))
+            except OSError:
+                grew = True
         if reader.padded or grew:
             # Either way the contents are not what was on disk when the scan
             # sized it. The member is still the declared length, so the bundle
@@ -212,35 +329,108 @@ class BundleWriter:
         self.result.file_digests[archive_name] = digest
         return digest
 
+    def add_directory(self, source: os.PathLike[str] | str, archive_name: str) -> None:
+        """Record a folder with nothing in it, which no file would bring back."""
+        info = tarfile.TarInfo(name=archive_name)
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        try:
+            stat_result = os.stat(pathutil.extended(source))
+            info.mtime = int(stat_result.st_mtime)
+            info.pax_headers = _details(stat_result)
+        except OSError:
+            pass
+        try:
+            self._tar.addfile(info)
+        except OSError as exc:
+            raise self._write_error(exc) from exc
+
     def add_bytes(self, archive_name: str, data: bytes) -> str:
         """Add an in-memory member, e.g. the manifest itself."""
         info = tarfile.TarInfo(name=archive_name)
         info.size = len(data)
         info.mtime = 0
-        self._tar.addfile(info, io.BytesIO(data))
+        try:
+            self._tar.addfile(info, io.BytesIO(data))
+        except OSError as exc:
+            raise self._write_error(exc) from exc
         digest = hashlib.sha256(data).hexdigest()
         self.result.file_digests[archive_name] = digest
         return digest
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self._tar is not None:
-            self._tar.close()
+        if exc_type is not None:
+            self._abandon()
+            return
+        try:
+            self._finish()
+        except BaseException as problem:
+            # Closing writes the last of everything, so this is where a disk
+            # that filled up at the very end is found out.
+            self._abandon()
+            if isinstance(problem, OSError):
+                raise self._write_error(problem) from problem
+            raise
+
+    def _finish(self) -> None:
+        self._tar.close()
         if self._gzip is not None:
             self._gzip.close()
-        if self._encryptor is not None:
-            self._encryptor.close()
-            self.result.chunk_count = self._encryptor.chunk_count
-        if self._payload_hasher is not None:
-            self.result.payload_sha256 = self._payload_hasher.hexdigest()
-            self.result.payload_size = self._payload_hasher.bytes_written
+        self._encryptor.close()
+        self.result.chunk_count = self._encryptor.chunk_count
+        self.result.payload_sha256 = self._payload_hasher.hexdigest()
+        self.result.payload_size = self._payload_hasher.bytes_written
+        self.result.ciphertext_sha256 = self._outer_hasher.hexdigest()
+        self.result.ciphertext_size = self._outer_hasher.bytes_written
+        # On the drive, not in a buffer on its way there: the next things to
+        # happen are the check that reads it back and somebody pulling the
+        # stick out.
+        self._file.flush()
+        os.fsync(self._file.fileno())
+        self._file.close()
+        os.replace(pathutil.extended(self.part_path), pathutil.extended(self.path))
+
+    def _abandon(self) -> None:
+        """Drop the unfinished bundle. Never raises: something already went wrong.
+
+        A half-written bundle is worse than none: it looks restorable.
+        """
         if self._outer_hasher is not None:
-            self.result.ciphertext_sha256 = self._outer_hasher.hexdigest()
-            self.result.ciphertext_size = self._outer_hasher.bytes_written
-        if self._file is not None:
-            self._file.close()
-        if exc_type is not None and self.path.exists():
-            # A half-written bundle is worse than none: it looks restorable.
-            self.path.unlink(missing_ok=True)
+            self._outer_hasher.discard = True
+        for layer in (self._tar, self._gzip, self._encryptor, self._file):
+            if layer is None:
+                continue
+            try:
+                layer.close()
+            except Exception:  # noqa: BLE001 -- the first error is the one that matters
+                log.debug("closing an abandoned bundle", exc_info=True)
+        try:
+            os.unlink(pathutil.extended(self.part_path))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("could not remove %s: %s", self.part_path, exc)
+
+
+def part_path(path: os.PathLike[str] | str) -> Path:
+    """Where a bundle is written until it is finished."""
+    target = Path(os.fspath(path))
+    return target.with_name(target.name + PART_SUFFIX)
+
+
+def _details(stat_result: os.stat_result) -> dict[str, str]:
+    """What tar has no field for: hidden and read-only, and when it was made."""
+    details: dict[str, str] = {}
+    attributes = getattr(stat_result, "st_file_attributes", 0) & CARRIED_ATTRIBUTES
+    if attributes:
+        details[PAX_ATTRIBUTES] = str(attributes)
+    created = getattr(stat_result, "st_birthtime", None)
+    if created is None and os.name == "nt":
+        # Windows before Python 3.12 keeps the creation time here.
+        created = getattr(stat_result, "st_ctime", None)
+    if created is not None and created > 0:
+        details[PAX_CREATED] = f"{created:.6f}"
+    return details
 
 
 def read_header(path: os.PathLike[str] | str) -> tuple[dict, bytes, BinaryIO]:

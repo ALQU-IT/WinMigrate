@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 import re
-import tempfile
 from pathlib import Path
 
 from ..models import (
@@ -32,30 +31,29 @@ from ..models import (
 )
 from ..models import Note
 from ..platform_win import Environment
-from ..util import process
+from ..util import process, staging
 
 log = logging.getLogger(__name__)
 
-PROFILE_NAME_PATTERN = re.compile(r"^\s*All User Profile\s*:\s*(.+?)\s*$", re.MULTILINE)
+#: One saved network in the list: an indented label, a colon, the name. The
+#: label is "All User Profile" in English and something else in every other
+#: language, so it is the shape that is matched and not the words.
+PROFILE_NAME_PATTERN = re.compile(r"^[ \t]+[^:\r\n]*[^:\s][^:\r\n]*:[ \t]+(.*\S)[ \t]*\r?$", re.MULTILINE)
 
-#: The header netsh prints above the list, even when the list is empty.
+#: The rule netsh draws under each heading, even when the list is empty.
 #:
-#: A machine with a Wi-Fi adapter and no saved networks gets "Profiles on
-#: interface Wi-Fi:", nothing under it, and exit code 1 -- and an exit code was
+#: A machine with a Wi-Fi adapter and no saved networks gets the headings,
+#: nothing under them, and exit code 1 -- and an exit code was
 #: being read as the answer, so a desktop that had simply never joined a network
 #: was told its profiles "could not be listed" and to try again from an account
 #: that can read them. There was no such account: there was nothing to read.
-#: Localised like the name label above, and failing the same way -- an
-#: unrecognised language falls back to believing the exit code.
-LISTING_HEADER = re.compile(r"^\s*Profiles on interface\b", re.MULTILINE)
+LISTING_HEADER = re.compile(r"^-{5,}\s*$", re.MULTILINE)
 
 
 def parse_profile_names(netsh_output: str) -> list[str]:
-    """Pull SSIDs out of ``netsh wlan show profiles`` output.
+    """Pull SSIDs out of ``netsh wlan show profiles`` output, in any language.
 
-    Independent of display language would be ideal, but netsh localises the
-    label; this matches the common English form and is where a localisation fix
-    would go. Returns names in listed order, de-duplicated.
+    Returns names in listed order, de-duplicated.
     """
     names: list[str] = []
     for match in PROFILE_NAME_PATTERN.finditer(netsh_output or ""):
@@ -151,4 +149,4 @@ def export_profiles(out_dir: Path, runner=process.run) -> tuple[list[Path], str 
 
 
 def temp_export_dir() -> Path:  # pragma: no cover - trivial
-    return Path(tempfile.mkdtemp(prefix="winmigrate-wifi-"))
+    return staging.folder("winmigrate-wifi-")

@@ -22,6 +22,7 @@ Three things this window does that a console does not have to think about:
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import logging
 import os
@@ -1351,8 +1352,73 @@ class WinMigrateWizard:
         ttk.Button(row, text="Select none", command=lambda: self._set_all(False)).pack(
             side="left", padx=self._px(8)
         )
+        self.add_folder_button = ttk.Button(
+            row, text="Add a folder\u2026", command=self._pick_extra_folder
+        )
+        self.add_folder_button.pack(side="left")
         self.total_label = ttk.Label(row, text="", style="Body.TLabel")
         self.total_label.pack(side="right")
+        self.scan_warnings = ttk.Label(
+            page, text="", style="Hint.TLabel", justify="left", wraplength=self._px(640)
+        )
+        self.scan_warnings.pack(anchor="w", pady=self._px((4, 0)))
+
+    def _pick_extra_folder(self) -> None:
+        """Take a folder the scan had no reason to look in, such as D:\\Photos."""
+        from tkinter import filedialog  # noqa: PLC0415
+
+        chosen = filedialog.askdirectory(title="Also back up this folder")
+        if not chosen or self.scan_result is None:
+            return
+        self.add_folder_button.configure(state="disabled")
+        self.scan_warnings.configure(text=f"Counting what is in {Path(chosen)}\u2026")
+        threading.Thread(
+            target=self._extra_folder_worker,
+            args=(self.scan_result, Path(chosen), self._config()),
+            daemon=True,
+        ).start()
+
+    def _extra_folder_worker(self, plan: Any, folder: Path, config: ScanConfig) -> None:
+        # Counted against a copy: the plan belongs to the window's own thread.
+        from ..scan.runner import add_extra_folder  # noqa: PLC0415
+
+        trial = dataclasses.replace(plan, items=list(plan.items), notes=[])
+        try:
+            item, _long = add_extra_folder(trial, folder, config, self._environment(config))
+            said = "; ".join(note.message for note in trial.notes)
+        except Exception as exc:  # noqa: BLE001 -- surfaced on the page
+            log.error("could not add %s", folder, exc_info=True)
+            item, said = None, f"{folder} could not be added: {exc}"
+        self.events.put(("folder-added", (plan, folder, item, said)))
+
+    def _folder_added(self, plan: Any, folder: Path, item: Any, said: str) -> None:
+        from ..models import Action  # noqa: PLC0415
+
+        self.add_folder_button.configure(state="normal")
+        if plan is not self.scan_result or self.step in (Step.WORKING, Step.DONE):
+            return  # scanned again, or already being written, in the meantime
+        if item is not None:
+            if item.action is Action.CAPTURE:
+                plan.items.append(item)
+                self.data.rows = selection.rows_for(plan)
+                self.data.selected.add(item.id)
+                log.info("added a folder to the plan (%d files)", item.file_count)
+            else:
+                said = f"There is nothing in {folder} to back up."
+        self._render_rows()
+        if said:
+            self.scan_warnings.configure(text=said)
+
+    def _render_scan_warnings(self) -> None:
+        """What the scan warned about, on the page where it can still be acted on."""
+        found = [
+            note.message for note in (self.scan_result.notes if self.scan_result else [])
+            if note.severity is not Severity.INFO
+        ]
+        lines = [f"\u26a0 {message}" for message in found[:3]]
+        if len(found) > 3:
+            lines.append(f"and {len(found) - 3} more warnings")
+        self.scan_warnings.configure(text=typeset("\n".join(lines)))
 
     def _page_credentials(self, page: Any) -> None:
         """The Credential Manager handoff, which only the command line had.
@@ -1879,6 +1945,13 @@ class WinMigrateWizard:
             (self.capture_report.failures if self.capture_report else [])
         }
         done: list[str] = []
+        # A backup that did not pass its check, or whose check never finished,
+        # is not a reason to delete the only other copy of anything.
+        checked = self.verify_report
+        if self.verify_failure or (checked is not None and not checked.ok):
+            log.info("not shredding the exported passwords: the backup did not check out")
+            return ["The passwords you exported were left where they are, because the "
+                    "backup did not pass its check."]
         seen: set[str] = set()
         for export in self.data.passwords_added.values():
             path = export.csv_path
@@ -2082,6 +2155,7 @@ class WinMigrateWizard:
             self._start_scan()
         elif step is Step.SELECT:
             self._render_rows()
+            self._render_scan_warnings()
         elif step is Step.PASSWORDS:
             self._render_passwords()
         elif step is Step.CREDENTIALS:
@@ -2468,7 +2542,7 @@ class WinMigrateWizard:
                 if row.selectable:
                     mark = TICKED if row.item_id in self.data.selected else UNTICKED
                     # An offered row says why it is not ticked yet.
-                    note = "encrypted only" if row.secret else row.reason
+                    note = row.reason or ("encrypted only" if row.secret else "")
                     tags = ("secret",) if row.secret else ()
                 else:
                     mark, note, tags = BLOCKED, row.reason, ("blocked",)
@@ -2579,6 +2653,11 @@ class WinMigrateWizard:
             return
         self.replace_var.set(False)
         self.replace_check.pack_forget()
+        needed, _files = selection.selected_totals(self.data.rows, self.data.selected)
+        problem = capture_mod.destination_problem(Path(output).parent, needed) if output else None
+        if problem:
+            self.output_hint.configure(text=problem[:1].upper() + problem[1:])
+            return
         if output and defaults.same_drive(output, self.profile_var.get()):
             self.output_hint.configure(
                 text="This is the same drive the profile is on, so it needs as much "
@@ -4074,6 +4153,9 @@ class WinMigrateWizard:
             self.events.put(("error", (str(exc), traceback.format_exc())))
 
     def _start_capture(self) -> None:
+        # What an earlier attempt's check found says nothing about this one.
+        self.verify_report = None
+        self.verify_failure = ""
         total_bytes, _files = selection.selected_totals(self.data.rows, self.data.selected)
         self._capture_total = max(total_bytes, 1)
         self._capture_done = 0
@@ -4372,6 +4454,8 @@ class WinMigrateWizard:
                 len(payload.mismatches),
                 len(payload.missing),
             )
+        elif kind == "folder-added":
+            self._folder_added(*payload)
         elif kind == "scanned":
             # A new scan is a new plan, and nothing staged against the old one
             # is in it. Chief among them the password exports: keeping those

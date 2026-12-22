@@ -24,7 +24,9 @@ from __future__ import annotations
 import logging
 import errno
 import os
+import re
 import shutil
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,13 +37,13 @@ from . import bundle as bundle_mod
 from . import compression as compression_mod
 from . import crypto, keepawake, manifest as manifest_mod, vss
 from .config import ScanConfig, config_for_item
-from .errors import WinMigrateError
+from .errors import CaptureCancelled, CaptureError
 from .models import Action, Item, Kind, Note, ScanResult, Severity, utcnow
 from .platform_win import Environment, expose_cloud_placeholders
-from .scan import CaptureFile, walk_tree
+from .scan import CaptureFile, EmptyFolder, walk_tree
 from .util import hashing
 from .util import paths as pathutil
-from .util import humanize
+from .util import humanize, staging
 
 log = logging.getLogger(__name__)
 
@@ -51,11 +53,11 @@ SECRETS_PREFIX = "secrets/"
 #: Leave the target volume some room rather than filling it exactly.
 FREE_SPACE_MARGIN = 512 * 1024 * 1024
 
+#: The longest file FAT and FAT32 can hold. Most memory sticks up to 32 GB come
+#: formatted that way, and a backup is one file.
+FAT_FILE_LIMIT = 4 * 1024**3 - 1
+
 ProgressCallback = Callable[[str, int], None]
-
-
-class CaptureError(WinMigrateError):
-    """Capture could not start, or could not finish safely."""
 
 
 @dataclass(slots=True)
@@ -102,9 +104,52 @@ class CaptureReport:
 def check_free_space(destination: Path, required_bytes: int) -> tuple[bool, int]:
     """Is there room for the bundle? Returns ``(ok, free_bytes)``."""
     target = destination if destination.is_dir() else destination.parent
-    target.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(target).free
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(target).free
+    except OSError as exc:
+        raise CaptureError(
+            f"the backup cannot be saved in {target}: {exc.strerror or exc}. Check "
+            f"that the drive is connected, or choose another place."
+        ) from exc
     return free >= required_bytes + FREE_SPACE_MARGIN, free
+
+
+def filesystem_of(path: Path) -> str:
+    """The file system ``path`` is on, such as ``NTFS``. Empty when unknown."""
+    if not pathutil.is_windows():
+        return ""
+    try:
+        import ctypes  # noqa: PLC0415
+
+        kernel32 = ctypes.windll.kernel32
+        root = ctypes.create_unicode_buffer(1024)
+        if not kernel32.GetVolumePathNameW(os.path.abspath(path), root, len(root)):
+            return ""
+        name = ctypes.create_unicode_buffer(64)
+        if not kernel32.GetVolumeInformationW(
+            root.value, None, 0, None, None, None, name, len(name)
+        ):
+            return ""
+        return name.value
+    except Exception:  # noqa: BLE001 -- a check that cannot run must not stop a backup
+        log.debug("could not tell the file system of %s", path, exc_info=True)
+        return ""
+
+
+def destination_problem(path: Path, required_bytes: int) -> str | None:
+    """Why a backup this size will not fit in one file there, or ``None``."""
+    if required_bytes <= FAT_FILE_LIMIT:
+        return None
+    kind = filesystem_of(path).upper()
+    if kind not in {"FAT", "FAT32"}:
+        return None
+    return (
+        f"the drive is formatted as {kind}, which cannot hold a file larger than "
+        f"4 GB, and this backup is about {humanize.bytes_(required_bytes)}. Choose "
+        f"another drive, or format this one as exFAT or NTFS first (that erases "
+        f"what is on it)."
+    )
 
 
 def capture(
@@ -113,8 +158,15 @@ def capture(
     config: ScanConfig,
     env: Environment,
     progress: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
 ) -> CaptureReport:
-    """Write the planned items into an encrypted bundle."""
+    """Write the planned items into an encrypted bundle.
+
+    Setting ``cancel`` stops it, also in the middle of a large file or while
+    Windows is making a shadow copy. It then raises
+    :class:`~winmigrate.errors.CaptureCancelled`, once everything it had
+    started is cleaned up.
+    """
     started = time.monotonic()
     # The capture may run in a different process from the scan it was planned
     # by, and has to see sync folders the way the scan did.
@@ -123,11 +175,6 @@ def capture(
     if output.suffix != ".dat":
         output = output.with_suffix(".dat")
     manifest_path = output.with_suffix(".manifest.json")
-
-    # files-only promises no credential material travels, and a Wi-Fi export
-    # carries the network passwords in the clear.
-    if config.include_wifi and not config.files_only:
-        _add_wifi_profiles(scan, env)
 
     totals = scan.totals()
     if not options.skip_space_check:
@@ -140,6 +187,10 @@ def capture(
                 f"it cannot be relied on for media or disk images. Free some space, "
                 f"choose another destination, or pass --no-space-check to try anyway."
             )
+
+        problem = destination_problem(output.parent, totals.capture_bytes)
+        if problem:
+            raise CaptureError(f"{problem} Or pass --no-space-check to try anyway.")
 
     if not options.overwrite and (output.exists() or manifest_path.exists()):
         # A bundle written to a name that is already taken destroys the backup
@@ -159,7 +210,7 @@ def capture(
     # restores onto the new machine looking exactly like a real backup.
     own_files = {
         pathutil.normalize_key(path)
-        for path in (output, manifest_path, output.with_suffix(".manifest.json"))
+        for path in (output, bundle_mod.part_path(output), manifest_path)
     }
     if pathutil.is_within(output, env.profile_root):
         report.notes.append(
@@ -188,7 +239,8 @@ def capture(
         and (item.archive_path or "").startswith(SECRETS_PREFIX)
     )
 
-    shadow = _open_shadow_copy(scan, options, report, progress)
+    _stop_if_asked(cancel)
+    shadow = _open_shadow_copy(scan, options, report, progress, cancel)
 
     algorithm, level = compression_mod.choose(
         options.compression, totals.compressible_bytes, totals.capture_bytes
@@ -220,19 +272,39 @@ def capture(
         # at thirty minutes is a bundle that stops halfway with nothing on
         # screen in the morning to say why.
         with keepawake.KeepAwake("capture"), bundle_mod.BundleWriter(
-            output, options.passphrase, header
+            output, options.passphrase, header, cancel
         ) as writer:
+            # files-only promises no credential material travels, and a Wi-Fi
+            # export carries the network passwords in the clear. Exported only
+            # now, taken first and deleted at once: on the disk for seconds,
+            # not for the hours the rest may take.
+            wifi: list[Item] = []
+            if config.include_wifi and not config.files_only:
+                staged = _add_wifi_profiles(scan, env)
+                try:
+                    wifi = [item for item in scan.items if item.id.startswith("wifi:xml:")]
+                    for item in wifi:
+                        _capture_item(
+                            item, writer, scan, config, env, None, report, progress,
+                            own_files, cancel=cancel,
+                        )
+                finally:
+                    if staged is not None:
+                        staging.remove(staged)
             for item in scan.items:
+                if any(item is taken for taken in wifi):
+                    continue
                 if item.action is not Action.CAPTURE or item.kind not in {Kind.TREE, Kind.FILE}:
                     continue
                 _capture_item(
                     item, writer, scan, config, env, shadow, report, progress,
-                    own_files, secret_sources,
+                    own_files, secret_sources, cancel,
                 )
+            _stop_if_asked(cancel)
             manifest = manifest_mod.build(scan)
             writer.add_bytes(
                 manifest_mod.MANIFEST_ARCHIVE_NAME,
-                manifest_mod.dumps(manifest).encode("utf-8"),
+                manifest_mod.dumps(manifest).encode("utf-8", "replace"),
             )
     finally:
         if shadow is not None:
@@ -254,11 +326,44 @@ def capture(
         payload_size=result.payload_size,
     )
     full_manifest = manifest_mod.build(scan, info)
-    manifest_path.write_text(
-        manifest_mod.dumps(manifest_mod.public_view(full_manifest)), encoding="utf-8"
+    _write_sidecar(
+        manifest_path, manifest_mod.dumps(manifest_mod.public_view(full_manifest)), report
     )
     log.info("bundle written: %s (%s)", output, humanize.bytes_(report.bundle_bytes))
     return report
+
+
+def _stop_if_asked(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise CaptureCancelled("the backup was stopped")
+
+
+def _write_sidecar(path: Path, text: str, report: CaptureReport) -> None:
+    """Put the sidecar next to the finished bundle, whole or not at all.
+
+    The bundle is complete without it. What must not happen is an older one
+    staying there: it describes the backup that was replaced, and the new one
+    would be called damaged for not matching it.
+    """
+    temporary = path.with_name(path.name + bundle_mod.PART_SUFFIX)
+    try:
+        temporary.write_text(text, encoding="utf-8", errors="replace")
+        os.replace(temporary, path)
+    except OSError as exc:
+        log.warning("could not write %s: %s", path, exc)
+        for leftover in (temporary, path):
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                log.warning("could not remove %s", leftover)
+        report.notes.append(
+            Note(
+                Severity.WARNING,
+                f"{path.name} could not be written next to the backup",
+                "The backup itself is complete and can be restored without it. "
+                f"({exc.strerror or exc})",
+            )
+        )
 
 
 def _open_shadow_copy(
@@ -266,61 +371,102 @@ def _open_shadow_copy(
     options: CaptureOptions,
     report: CaptureReport,
     progress: ProgressCallback | None = None,
-):
-    """Try for a shadow copy; carry on without one, saying so.
+    cancel: threading.Event | None = None,
+) -> vss.ShadowSet | None:
+    """Try for a shadow copy of each drive; carry on without one, saying so.
 
     This runs before a single byte is written, and on a busy machine Windows can
     take minutes over it. Until now that time was spent in silence, in front of
     a progress bar truthfully stopped at zero -- which is indistinguishable from
     a hang, and was reported as one. So it says what it is waiting for, both on
     screen and in the log.
+
+    A drive Windows will not make one of is read directly. The others keep
+    theirs: a memory card with somebody's music on it is no reason to read
+    Outlook's open files without one.
     """
     if not options.use_vss or not vss.is_windows():
         return None
+    probes = [scan.source.profile_path] + [
+        item.source_path
+        for item in getattr(scan, "items", [])
+        if item.source_path
+        and item.action is Action.CAPTURE
+        and item.kind in {Kind.TREE, Kind.FILE}
+    ]
+    shadows = vss.ShadowSet()
     try:
-        volume = vss.volume_of(scan.source.profile_path)
-        if progress is not None:
-            # Zero bytes: this moves the wording, not the bar. Nothing has been
-            # captured yet and the bar must not pretend otherwise.
-            # ASCII on purpose: this string is also a rich progress description
-            # on a console whose code page is often cp1252, where an em dash or
-            # an ellipsis is an encoding error instead of a word.
-            progress("asking Windows for a shadow copy (this can take a few minutes)", 0)
-        log.info("creating a shadow copy of %s (this can take several minutes)", volume)
-        started = time.monotonic()
-        shadow = vss.create(volume)
-        log.info("shadow copy ready after %.0f s", time.monotonic() - started)
-        if not vss.usable_for(shadow, scan.source.profile_path):
-            # Reading through a snapshot that does not resolve fails every file.
-            # Direct reads are what happens without administrator rights anyway,
-            # so falling back costs the locked files and nothing else.
-            shadow.remove()
-            report.notes.append(
-                Note(
-                    Severity.WARNING,
-                    "the shadow copy could not be read, so files are being read "
-                    "directly instead",
-                    "Files held open by running programs may be unreadable or "
-                    "copied in a torn state; they are listed at the end.",
-                )
-            )
-            log.warning("shadow copy created but unusable; falling back to direct reads")
-            return None
-        report.used_shadow_copy = True
-        if progress is not None:
-            progress("shadow copy ready; starting the backup", 0)
-        return shadow
+        for volume in vss.local_volumes(probes):
+            _stop_if_asked(cancel)
+            if progress is not None:
+                # Zero bytes: this moves the wording, not the bar. Nothing has been
+                # captured yet and the bar must not pretend otherwise.
+                # ASCII on purpose: this string is also a rich progress description
+                # on a console whose code page is often cp1252, where an em dash or
+                # an ellipsis is an encoding error instead of a word.
+                progress("asking Windows for a shadow copy (this can take a few minutes)", 0)
+            probe = next(path for path in probes if _is_on(path, volume))
+            shadow = _shadow_of(volume, probe, report, cancel)
+            if shadow is not None:
+                shadows.add(volume, shadow)
+        _stop_if_asked(cancel)
+    except BaseException:
+        shadows.remove()
+        raise
+    if not shadows.copies:
+        return None
+    report.used_shadow_copy = True
+    if progress is not None:
+        progress("shadow copy ready; starting the backup", 0)
+    return shadows
+
+
+def _is_on(path, volume: str) -> bool:
+    try:
+        return vss.volume_of(path).upper() == volume
+    except vss.ShadowCopyError:
+        return False
+
+
+def _shadow_of(
+    volume: str, probe, report: CaptureReport, cancel: threading.Event | None
+) -> vss.ShadowCopy | None:
+    """A shadow copy of one drive that can be read, or ``None`` with a note."""
+    drive = volume.rstrip("\\")
+    log.info("creating a shadow copy of %s (this can take several minutes)", volume)
+    started = time.monotonic()
+    try:
+        shadow = vss.create(volume, cancel)
     except vss.ShadowCopyError as exc:
+        _stop_if_asked(cancel)
         report.notes.append(
             Note(
                 Severity.WARNING,
-                "capturing without a shadow copy: files held open by running "
-                "programs may be unreadable or inconsistent",
+                f"capturing {drive} without a shadow copy: files held open by "
+                f"running programs may be unreadable or inconsistent",
                 str(exc),
             )
         )
-        log.warning("no shadow copy: %s", exc)
+        log.warning("no shadow copy of %s: %s", volume, exc)
         return None
+    log.info("shadow copy ready after %.0f s", time.monotonic() - started)
+    if vss.usable_for(shadow, probe):
+        return shadow
+    # Reading through a snapshot that does not resolve fails every file.
+    # Direct reads are what happens without administrator rights anyway,
+    # so falling back costs the locked files and nothing else.
+    shadow.remove()
+    report.notes.append(
+        Note(
+            Severity.WARNING,
+            f"the shadow copy of {drive} could not be read, so files are being "
+            f"read directly instead",
+            "Files held open by running programs may be unreadable or "
+            "copied in a torn state; they are listed at the end.",
+        )
+    )
+    log.warning("shadow copy created but unusable; falling back to direct reads")
+    return None
 
 
 def _under_any(key: str, roots: tuple[str, ...]) -> bool:
@@ -344,21 +490,57 @@ def _add_with_fallback(writer, real: Path, shadow, archive_name: str) -> tuple[s
     inside the capture window, which for a database's temporary files is normal
     and is worth saying much more quietly than "could not capture".
     """
-    source = shadow.map(real) if shadow is not None else real
-    try:
-        return writer.add_file(source, archive_name), "captured"
-    except OSError as exc:
-        if exc.errno != errno.ENOENT:
-            return None, (exc.strerror or str(exc))
-
-    if shadow is not None:
-        # Not in the snapshot; it may be a file the snapshot predates.
+    problem = "vanished"
+    sources = [shadow.map(real)] if shadow is not None else []
+    if not sources or str(sources[0]) != str(real):
+        sources.append(real)
+    for source in sources:
         try:
-            return writer.add_file(real, archive_name), "captured"
+            return writer.add_file(source, archive_name), "captured"
         except OSError as exc:
+            # A real reason outranks "not there": a file the snapshot could not
+            # read and that has since been deleted was still not captured.
             if exc.errno != errno.ENOENT:
-                return None, (exc.strerror or str(exc))
-    return None, "vanished"
+                problem = exc.strerror or str(exc)
+    return None, problem
+
+
+#: Half of a surrogate pair. Windows accepts one in a file name; UTF-8, which
+#: is what an archive name and a manifest are written in, does not.
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def writable_name(name: str) -> str:
+    """``name`` with anything an archive cannot spell replaced."""
+    return _LONE_SURROGATE.sub("\ufffd", name)
+
+
+def _name_in_archive(relative: str, taken: set[str]) -> str:
+    """The name a file goes by in the bundle: its own, wherever that can be written."""
+    clean = writable_name(relative)
+    if clean == relative:
+        return relative
+    stem, dot, suffix = clean.rpartition(".")
+    if not dot or "/" in suffix:
+        stem, suffix = clean, ""
+    unique = clean
+    number = 2
+    while unique in taken:
+        unique = f"{stem} ({number}){dot if suffix else ''}{suffix}"
+        number += 1
+    taken.add(unique)
+    return unique
+
+
+def _note_damage(
+    item: Item, writer, archive_name: str, relative: str, path: Path, report: CaptureReport
+) -> None:
+    """Say so when a read error cut a file short. It is in the bundle, with a hole."""
+    reason = writer.result.damaged.get(archive_name)
+    if reason is None:
+        return
+    item.damaged_files.append(relative)
+    report.failures.append((str(path), f"only part of it could be read: {reason}"))
 
 
 def _capture_item(
@@ -372,6 +554,7 @@ def _capture_item(
     progress: ProgressCallback | None,
     own_files: frozenset[str] | set[str] = frozenset(),
     secret_sources: tuple[str, ...] = (),
+    cancel: threading.Event | None = None,
 ) -> None:
     if not item.source_path or not item.archive_path:
         return
@@ -379,6 +562,9 @@ def _capture_item(
     # not exclude itself; every other item does.
     if item.archive_path.startswith(SECRETS_PREFIX):
         secret_sources = ()
+    _stop_if_asked(cancel)
+    item.archive_path = writable_name(item.archive_path)
+    item.damaged_files = []
     root = Path(item.source_path)
     digests: list[tuple[str, str]] = []
     captured_bytes = 0
@@ -412,7 +598,7 @@ def _capture_item(
                 size = 0
         finally:
             if staged is not None:
-                shutil.rmtree(staged.parent, ignore_errors=True)
+                staging.remove(staged.parent)
         if digest is None:
             if outcome == "vanished":
                 report.vanished.append(str(root))
@@ -423,6 +609,9 @@ def _capture_item(
             item.size_bytes = 0
             item.file_count = 0
             return
+        _note_damage(
+            item, writer, item.archive_path, writable_name(root.name), root, report
+        )
         report.captured_bytes += size
         report.captured_files += 1
         item.digest = digest
@@ -433,13 +622,21 @@ def _capture_item(
             progress(item.title, size)
         return
 
+    taken: set[str] = set()
     for event in _tree_files(item, root, config, env, scan):
+        _stop_if_asked(cancel)
+        if isinstance(event, EmptyFolder):
+            if not _under_any(pathutil.normalize_key(event.path), secret_sources):
+                relative = _name_in_archive(event.relative, taken)
+                writer.add_directory(event.path, f"{item.archive_path}/{relative}")
+            continue
         if not isinstance(event, CaptureFile):
             continue
         key = pathutil.normalize_key(event.path)
         if key in own_files or _under_any(key, secret_sources):
             continue
-        archive_name = f"{item.archive_path}/{event.relative}"
+        relative = _name_in_archive(event.relative, taken)
+        archive_name = f"{item.archive_path}/{relative}"
         digest, outcome = _add_with_fallback(writer, event.path, shadow, archive_name)
         if digest is None:
             # One locked or vanished file must not cost the whole capture.
@@ -450,7 +647,8 @@ def _capture_item(
                 report.failures.append((str(event.path), outcome))
                 log.warning("could not capture %s: %s", event.path, outcome)
             continue
-        digests.append((event.relative, digest))
+        _note_damage(item, writer, archive_name, relative, event.path, report)
+        digests.append((relative, digest))
         captured_bytes += event.size
         report.captured_bytes += event.size
         report.captured_files += 1
@@ -495,8 +693,6 @@ def _key_of(line: str) -> str:
 
 def _stage_without_keys(real: Path, shadow, keys: list[str]) -> tuple[Path | None, str]:
     """A temporary copy of ``real`` without ``keys``. ``(path, "")`` or ``(None, why)``."""
-    import tempfile  # noqa: PLC0415
-
     data = None
     problem = "vanished"
     for source in ([shadow.map(real)] if shadow is not None else []) + [real]:
@@ -507,7 +703,7 @@ def _stage_without_keys(real: Path, shadow, keys: list[str]) -> tuple[Path | Non
             problem = exc.strerror or str(exc)
     if data is None:
         return None, problem
-    folder = Path(tempfile.mkdtemp(prefix="winmigrate-scrub-"))
+    folder = staging.folder("winmigrate-scrub-")
     staged = folder / real.name
     staged.write_bytes(without_keys(data, keys))
     return staged, ""
@@ -532,8 +728,10 @@ def _tree_files(item: Item, root: Path, config: ScanConfig, env: Environment, sc
     )
 
 
-def _add_wifi_profiles(scan: ScanResult, env) -> None:  # pragma: no cover - Windows only
+def _add_wifi_profiles(scan: ScanResult, env) -> Path | None:  # pragma: no cover - Windows only
     """Export saved Wi-Fi profiles (with keys) and stage them as SECRET items.
+
+    Returns the folder they were exported to, for the caller to delete.
 
     Windows-only: it shells out to netsh. The XML holds the pre-shared keys, so
     each profile is captured encrypted-only, and a single follow-up explains the
@@ -543,14 +741,17 @@ def _add_wifi_profiles(scan: ScanResult, env) -> None:  # pragma: no cover - Win
     from .scan import wifi as wifi_mod  # noqa: PLC0415
 
     if not vss.is_windows():
-        return
+        return None
     out_dir = wifi_mod.temp_export_dir()
-    files, error = wifi_mod.export_profiles(out_dir)
-    if error or not files:
+    try:
+        files, error = wifi_mod.export_profiles(out_dir)
         if error:
             scan.add_note(Severity.WARNING, f"Wi-Fi export failed: {error}")
-        return
-    stage_wifi_items(scan, files)
+        stage_wifi_items(scan, files)
+    except BaseException:
+        staging.remove(out_dir)
+        raise
+    return out_dir
 
 
 #: Where the Wi-Fi profiles ride in the bundle; encrypted-only.
@@ -584,6 +785,8 @@ def stage_wifi_items(scan: ScanResult, files: list[Path]) -> None:
 
     scan.items = [item for item in scan.items if not item.id.startswith("wifi:xml:")]
     scan.followups = [followup for followup in scan.followups if followup.id != "wifi:restore"]
+    if not files:
+        return
     taken = {item.id for item in scan.items}
     for xml in files:
         slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in xml.stem).lower()

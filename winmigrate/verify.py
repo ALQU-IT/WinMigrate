@@ -163,7 +163,7 @@ def _compare(report: VerifyReport, manifest: dict, digests: dict[str, str]) -> N
             for name, value in digests.items()
             if name.startswith(prefix)
         }
-        if not members:
+        if not members and recorded != tree_digest([]):
             report.missing.append(item_id)
             log.error("%s: the manifest lists %s and the archive has nothing under it",
                       item_id, archive_path)
