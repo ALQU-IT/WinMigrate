@@ -39,6 +39,15 @@ class SecretRedactingFilter(logging.Filter):
         return not getattr(record, "secret", False)
 
 
+#: Pass as ``extra`` for a record that belongs in the log file and not on the
+#: console, where the same thing has been said in one sentence.
+FILE_ONLY = {"file_only": True}
+
+
+def _for_console(record: logging.LogRecord) -> bool:
+    return not getattr(record, "file_only", False)
+
+
 def _console_handler(console: object | None) -> logging.Handler:
     """A handler that cooperates with a live rich display, when there is one."""
     if console is None and getattr(sys, "stderr", None) is None:
@@ -97,6 +106,7 @@ def configure(
     handler = _console_handler(console)
     handler.setLevel(level)
     handler.addFilter(redactor)
+    handler.addFilter(_for_console)
     root.addHandler(handler)
 
     if log_file is None:
@@ -111,6 +121,16 @@ def configure(
     root.addHandler(file_handler)
     logging.getLogger(__name__).info("log started: %s", path)
     return path
+
+
+def is_logging_to(path: os.PathLike[str] | str) -> bool:
+    """Is a log at ``path`` already open?"""
+    wanted = os.path.abspath(pathutil.strip_extended(path))
+    return any(
+        isinstance(handler, logging.FileHandler)
+        and os.path.abspath(pathutil.strip_extended(handler.baseFilename)) == wanted
+        for handler in logging.getLogger().handlers
+    )
 
 
 def writable_log_path(
@@ -163,12 +183,12 @@ def log_start_banner(purpose: str, extra: Mapping[str, object] | None = None) ->
     is safe to record, and it is the single most useful line when a user says
     "I just ran it and nothing happened".
     """
-    from . import __version__  # noqa: PLC0415 -- avoids an import cycle at module load
+    from . import version_text  # noqa: PLC0415 -- avoids an import cycle at module load
 
     now = datetime.now().astimezone()
     utc = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     fields: dict[str, object] = {
-        "version": __version__,
+        "version": version_text(),
         "started": f"{now.isoformat(timespec='seconds')} (UTC {utc})",
         "purpose": purpose,
         "program": sys.executable,

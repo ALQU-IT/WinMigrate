@@ -12,12 +12,14 @@ line, where they would land in shell history and in the process list.
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import logging
 import sys
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import (
     BarColumn,
     Progress,
@@ -27,11 +29,12 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from . import __version__, capture as capture_mod, compression as compression_mod, logging_setup, presets, report, restore as restore_mod, vss
+from . import capture as capture_mod, compression as compression_mod, logging_setup, presets, report, restore as restore_mod, version_text, vss
 from .config import ScanConfig, config_from_dict, load_config_file
 from .gui import elevate as elevate_mod
 from .util import humanize
 from .util import paths as pathutil
+from .crypto import DecryptionError
 from .errors import ConfigError, WinMigrateError
 from .capture import CaptureOptions
 from .platform_win import Environment, require_windows
@@ -54,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version=f"winmigrate {__version__}")
+    parser.add_argument("--version", action="version", version=f"winmigrate {version_text()}")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--log-file", type=Path, help="write a detailed log here")
     common.add_argument("-v", "--verbose", action="store_true", help="show every item and debug logging")
@@ -68,6 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         scan_parser = subparsers.add_parser(name, parents=[common], help=help_text)
         _add_scan_arguments(scan_parser)
+        # Not on capture, which shares the rest: it asks questions and draws a
+        # progress bar on the same stream, so its output cannot be JSON.
+        scan_parser.add_argument(
+            "--json", action="store_true", help="print the plan as JSON instead of a table"
+        )
         scan_parser.set_defaults(func=cmd_scan)
 
     capture_parser = subparsers.add_parser(
@@ -379,13 +387,11 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_false",
         help="skip Notepad's unsaved tabs (they travel encrypted-only by default)",
     )
-    parser.add_argument("--json", action="store_true", help="print the plan as JSON instead of a table")
     parser.add_argument(
         "--save-plan",
         type=Path,
         metavar="PATH",
-        help="write the plan as JSON to PATH (the only file this command writes; "
-        "it holds the full inventory in plain text, so put it somewhere you control)",
+        help="write the plan as JSON to PATH (it holds the full inventory in plain text, so put it somewhere you control)",
     )
 
 
@@ -482,18 +488,80 @@ def cmd_scan(args: argparse.Namespace, console: Console) -> int:
             status.stop()
 
     plan = report.preview_to_dict(result)
-    if args.save_plan:
-        args.save_plan.parent.mkdir(parents=True, exist_ok=True)
-        args.save_plan.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        log.info("plan written: %s", args.save_plan)
-
+    _save_plan(args, plan)
     if args.json:
         emit_json(plan)
     else:
         report.render_preview(result, console, verbose=args.verbose)
-        if args.save_plan:
-            console.print(f"[dim]plan written to {args.save_plan}[/dim]")
+        _say_plan_saved(args, console)
     return 0
+
+
+def _save_plan(args: argparse.Namespace, plan: dict) -> None:
+    if not args.save_plan:
+        return
+    args.save_plan.parent.mkdir(parents=True, exist_ok=True)
+    args.save_plan.write_text(
+        json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    log.info("plan written: %s", args.save_plan)
+
+
+def _say_plan_saved(args: argparse.Namespace, console: Console) -> None:
+    if args.save_plan:
+        console.print(f"[dim]plan written to {escape(str(args.save_plan))}[/dim]")
+
+
+def _ask(console: Console, question: str) -> str:
+    """Ask on the console, even under --quiet.
+
+    A quiet console swallows the question and still waits for the answer, which
+    is a program that has stopped for no visible reason.
+    """
+    asking = Console(stderr=True) if console.quiet else console
+    return asking.input(question)
+
+
+def _passphrase_from_file(path: Path) -> tuple[str, bool]:
+    """The passphrase in ``path``, and whether the file began with a UTF-8 mark.
+
+    Windows PowerShell and Notepad put an invisible byte order mark at the front
+    of a file, or write it as UTF-16. Neither is part of what the user typed.
+    """
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"could not read the passphrase file {path}: {exc}") from exc
+    marked = raw.startswith(codecs.BOM_UTF8)
+    wide = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    try:
+        text = raw.decode("utf-16" if wide else "utf-8-sig").strip("\r\n")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            f"the passphrase file is not UTF-8 or UTF-16 text: {path}. "
+            "Save it as UTF-8 and try again."
+        ) from exc
+    if not text:
+        raise ConfigError(f"passphrase file is empty: {path}")
+    return text, marked
+
+
+def _with_passphrase(args: argparse.Namespace, use):
+    """Run ``use(passphrase)`` for a command that opens an existing backup.
+
+    Earlier versions kept a file's byte order mark as part of the passphrase, so
+    a backup made that way opens only with the mark in front. The same file is
+    still the key to it, and this is what keeps it working.
+    """
+    passphrase = _read_passphrase(args, confirm=False)
+    try:
+        return use(passphrase)
+    except DecryptionError:
+        path = getattr(args, "passphrase_file", None)
+        if not path or not _passphrase_from_file(path)[1]:
+            raise
+        log.info("trying the passphrase file again as earlier versions read it")
+        return use("\ufeff" + passphrase)
 
 
 def _read_passphrase(args: argparse.Namespace, *, confirm: bool) -> str:
@@ -507,10 +575,7 @@ def _read_passphrase(args: argparse.Namespace, *, confirm: bool) -> str:
 
     path = getattr(args, "passphrase_file", None)
     if path:
-        text = Path(path).read_text(encoding="utf-8").strip("\r\n")
-        if not text:
-            raise ConfigError(f"passphrase file is empty: {path}")
-        return text
+        return _passphrase_from_file(path)[0]
     passphrase = getpass.getpass("Passphrase: ")
     if not passphrase:
         raise ConfigError("a passphrase is required; the bundle is always encrypted")
@@ -526,6 +591,8 @@ def cmd_capture(args: argparse.Namespace, console: Console) -> int:
 
     result = run_scan(config, env)
     report.render_preview(result, console, verbose=args.verbose)
+    _save_plan(args, report.preview_to_dict(result))
+    _say_plan_saved(args, console)
 
     totals = result.totals()
     if totals.capture_files == 0:
@@ -535,7 +602,7 @@ def cmd_capture(args: argparse.Namespace, console: Console) -> int:
     output = Path(args.output) if args.output else Path(capture_mod.default_bundle_name(result))
     ok, free = capture_mod.check_free_space(output, totals.capture_bytes)
     console.print(
-        f"\nDestination [bold]{output}[/bold] — "
+        f"\nDestination [bold]{escape(str(output))}[/bold] — "
         f"{humanize.bytes_(free)} free, plan needs about "
         f"{humanize.bytes_(totals.capture_bytes)}"
         + ("" if ok else " [red](not enough)[/red]")
@@ -548,7 +615,7 @@ def cmd_capture(args: argparse.Namespace, console: Console) -> int:
             "[dim]The bundle is encrypted with a passphrase only you hold. "
             "There is no recovery if you lose it.[/dim]"
         )
-        answer = console.input("Write this bundle? [y/N] ").strip().lower()
+        answer = _ask(console, "Write this bundle? \\[y/N] ").strip().lower()
         if answer not in {"y", "yes"}:
             console.print("Nothing was written.")
             return 1
@@ -590,7 +657,7 @@ def cmd_capture(args: argparse.Namespace, console: Console) -> int:
 
         with console.status("[cyan]reading the bundle back…") as status:
             def on_verify(name: str, _size: int) -> None:
-                status.update(f"[cyan]checking {Path(name).name}…")
+                status.update(f"[cyan]checking {escape(Path(name).name)}…")
 
             verify_report = verify_mod.verify(
                 capture_report.bundle_path, passphrase, on_verify
@@ -655,7 +722,7 @@ def _collect_credential_backup(args, result, console) -> None:
     try:
         item = credentials_mod.ingest_backup(path, result)
     except (OSError, ValueError) as exc:
-        console.print(f"[yellow]Not including {path}: {exc}[/yellow]")
+        console.print(f"[yellow]Not including {escape(f'{path}: {exc}')}[/yellow]")
         return
     console.print(
         f"[green]Including your saved Windows sign-ins[/green] "
@@ -709,8 +776,9 @@ def _collect_browser_passwords(args, result, env, console) -> list[Path]:
             console.print(
                 f"\n[bold]{target.label}[/bold] has passwords saved locally (sync is off)."
             )
-            if console.input(
-                f"Export them from {target.label} into the bundle now? [y/N] "
+            if _ask(
+                console,
+                f"Export them from {target.label} into the bundle now? \\[y/N] "
             ).strip().lower() not in {"y", "yes"}:
                 continue
             opened = passwords_mod.open_export_page(target, env)
@@ -732,7 +800,7 @@ def _collect_browser_passwords(args, result, env, console) -> list[Path]:
                 "[dim]Use 'Export passwords' (it will ask for Windows Hello), save the "
                 "CSV, then paste its path below.[/dim]"
             )
-            raw = console.input("Path to the exported CSV (blank to skip): ").strip().strip('"')
+            raw = _ask(console, "Path to the exported CSV (blank to skip): ").strip().strip('"')
             if not raw:
                 continue
             item = _ingest_password_csv(target, Path(raw), result, console, passwords_mod)
@@ -785,8 +853,9 @@ def _shred_password_csvs(paths: list[Path], console: Console) -> None:
 
     if not paths:
         return
-    if console.input(
-        "\nShred the plaintext CSV(s) you exported now that they are in the bundle? [Y/n] "
+    if _ask(
+                console,
+                "\nShred the plaintext CSV(s) you exported now that they are in the bundle? \\[Y/n] "
     ).strip().lower() in {"n", "no"}:
         console.print("[dim]Left in place. Delete them yourself once you have verified the bundle.[/dim]")
         return
@@ -803,8 +872,13 @@ def cmd_inspect(args: argparse.Namespace, console: Console) -> int:
         report.render_bundle_summary(header, sidecar, console)
     checked, error = restore_mod.verify_sidecar(Path(args.bundle))
     if error:
-        console.print(f"[bold red]integrity:[/bold red] {error} — do not trust this bundle.[/bold red]")
+        _error_console().print(
+            f"[bold red]integrity: {escape(error)} — do not trust this bundle.[/bold red]"
+        )
         return 2
+    if args.json:
+        # Nothing after the JSON: whatever reads it would choke on a sentence.
+        return 0
     console.print(
         "[green]integrity: matches the sidecar digest (transfer intact)[/green]"
         if checked
@@ -821,29 +895,35 @@ def cmd_verify(args: argparse.Namespace, console: Console) -> int:
     """
     from . import verify as verify_mod  # noqa: PLC0415
 
-    passphrase = _read_passphrase(args, confirm=False)
-    with console.status("[cyan]reading the bundle back…") as status:
-        def on_progress(name: str, _size: int) -> None:
-            status.update(f"[cyan]checking {Path(name).name}…")
+    def check(passphrase: str):
+        with console.status("[cyan]reading the bundle back…") as status:
+            def on_progress(name: str, _size: int) -> None:
+                status.update(f"[cyan]checking {escape(Path(name).name)}…")
 
-        verify_report = verify_mod.verify(Path(args.bundle), passphrase, on_progress)
+            return verify_mod.verify(Path(args.bundle), passphrase, on_progress)
+
+    verify_report = _with_passphrase(args, check)
     report.render_verify_report(verify_report, console)
     return 0 if verify_report.ok else 3
 
 
 def cmd_restore(args: argparse.Namespace, console: Console) -> int:
     require_windows(allow_override=args.destination is not None or _override_allowed())
-    passphrase = _read_passphrase(args, confirm=False)
-    options = RestoreOptions(
-        bundle=args.bundle,
-        passphrase=passphrase,
-        destination=args.destination,
-        dry_run=args.dry_run,
-        overwrite=args.overwrite,
-        items=tuple(args.item),
-        apply_settings=getattr(args, "apply_settings", True),
-        space_check=getattr(args, "space_check", True),
-    )
+
+    def put_back(passphrase: str):
+        options = RestoreOptions(
+            bundle=args.bundle,
+            passphrase=passphrase,
+            destination=args.destination,
+            dry_run=args.dry_run,
+            overwrite=args.overwrite,
+            items=tuple(args.item),
+            apply_settings=getattr(args, "apply_settings", True),
+            space_check=getattr(args, "space_check", True),
+        )
+        with console.status("[cyan]restoring…"):
+            return restore_mod.restore(options)
+
     if not args.dry_run:
         # Before the work, not in the report afterwards: by then the browser
         # has been written to underneath itself. Read from the plaintext
@@ -858,8 +938,7 @@ def cmd_restore(args: argparse.Namespace, console: Console) -> int:
                 "the same time can damage its own data."
             )
 
-    with console.status("[cyan]restoring…"):
-        restore_report = restore_mod.restore(options)
+    restore_report = _with_passphrase(args, put_back)
     report.render_restore_report(restore_report, console, dry_run=args.dry_run)
     _say_default_apps(restore_report, console)
     return 0 if restore_report.ok else 3
@@ -986,7 +1065,7 @@ def _read_json_record(path: Path, console: Console) -> dict | None:
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        console.print(f"[yellow]Could not read {path.name}: {exc}[/yellow]")
+        console.print(f"[yellow]Could not read {escape(f'{path.name}: {exc}')}[/yellow]")
         return None
     return record if isinstance(record, dict) else None
 
@@ -994,8 +1073,11 @@ def _read_json_record(path: Path, console: Console) -> dict | None:
 def _install_apps(
     import_file: Path, results_file: Path | None, console: Console,
     only: "set[str] | None" = None,
-) -> None:
-    """Install each package on its own, saying what happened to each."""
+) -> bool:
+    """Install each package on its own, saying what happened to each.
+
+    True when every program asked for is on the machine afterwards.
+    """
     from . import reinstall as reinstall_mod
     from .util import process as process_mod
 
@@ -1005,7 +1087,7 @@ def _install_apps(
             "[yellow]None of the chosen programs are in the winget file.[/yellow]"
             if only is not None else "[yellow]The winget file lists no packages.[/yellow]"
         )
-        return
+        return only is None
     if results_file is not None:
         # A fresh file per run: answers from an earlier attempt must not be
         # read as this one's.
@@ -1031,7 +1113,7 @@ def _install_apps(
             reinstall_mod.append_result(results_file, result)
         mark = marks.get(result.outcome, f"[red]{result.outcome}[/red]")
         detail = f" -- {result.detail}" if result.detail and result.outcome != "already" else ""
-        console.print(f"      {mark}{detail}")
+        console.print(f"      {mark}{escape(detail)}")
 
     # In the console rather than captured: winget's own progress is what
     # somebody watching this window wants to see, and an installer that leaves
@@ -1041,16 +1123,21 @@ def _install_apps(
         on_start=started, on_result=finished,
     )
     counts = reinstall_mod.tally(results)
+    # Whatever is not one of the two good answers, however it went wrong, and
+    # any that were never reached.
+    here = counts.get("installed", 0) + counts.get("already", 0)
+    missing = len(wanted) - here
     console.print(
         f"\n[bold]{counts.get('installed', 0)} installed, "
         f"{counts.get('already', 0)} already here, "
-        f"{counts.get('failed', 0) + counts.get('not_found', 0)} not installed.[/bold]"
+        f"{missing} not installed.[/bold]"
     )
     if counts.get("no_winget"):
         console.print(
             "[yellow]winget is not on this machine. Install 'App Installer' from the "
             "Microsoft Store and run this again.[/yellow]"
         )
+    return missing == 0
 
 
 def cmd_reinstall(args: argparse.Namespace, console: Console) -> int:
@@ -1075,7 +1162,12 @@ def cmd_reinstall(args: argparse.Namespace, console: Console) -> int:
     company_file = directory / reinstall_mod.COMPANY_APPS_FILE
     artifacts.company_apps = company_file if company_file.is_file() else None
     if artifacts.winget_import:
-        export = json.loads(artifacts.winget_import.read_text(encoding="utf-8"))
+        try:
+            export = json.loads(artifacts.winget_import.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ConfigError(
+                f"the program list is damaged and cannot be read: {import_file}: {exc}"
+            ) from exc
         artifacts.reinstallable_count = sum(
             len(source.get("Packages", []) or []) for source in export.get("Sources", []) or []
         )
@@ -1095,7 +1187,7 @@ def cmd_reinstall(args: argparse.Namespace, console: Console) -> int:
             "time, may prompt for elevation, and installs current versions rather "
             "than the exact versions from the old machine.[/yellow]"
         )
-        if console.input("Go ahead? [y/N] ").strip().lower() not in {"y", "yes"}:
+        if _ask(console, "Go ahead? \\[y/N] ").strip().lower() not in {"y", "yes"}:
             console.print("Nothing was installed.")
             return 1
 
@@ -1111,7 +1203,9 @@ def cmd_reinstall(args: argparse.Namespace, console: Console) -> int:
                     only = reinstall_mod.read_selection(args.only)
                 except ValueError as exc:
                     raise ConfigError(str(exc)) from exc
-            _install_apps(artifacts.winget_import, args.results, console, only)
+            if not _install_apps(artifacts.winget_import, args.results, console, only):
+                # 3, as elsewhere: it ran, and not everything asked for is here.
+                status = 3
             # Not for the window's helper: that runs as whoever typed the
             # administrator password, and login programs belong to the person
             # whose machine this is. The window puts them back itself.
@@ -1150,13 +1244,40 @@ def _override_allowed() -> bool:
     return os.environ.get("WINMIGRATE_ALLOW_NON_WINDOWS") == "1"
 
 
+def _error_console() -> Console:
+    """Where problems are printed: never swallowed by --quiet, never in the
+    way of JSON on stdout."""
+    return Console(stderr=True)
+
+
+#: What Ctrl+C left behind, by command. "Nothing was written" was printed for
+#: all of them, including a restore stopped halfway.
+INTERRUPTED = {
+    "capture": "interrupted; the backup was not finished",
+    "restore": "interrupted; files already put back stay where they are. "
+               "Run the same command again to finish",
+    "reinstall": "interrupted; programs already installed stay installed",
+}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     console = Console(stderr=False, quiet=args.quiet)
-    log_path = logging_setup.configure(
-        args.log_file, verbose=args.verbose, quiet=args.quiet, console=console
-    )
+    # Warnings share the console the progress bar is on, so that the two do not
+    # draw over each other -- except where that console is silent, or where
+    # stdout belongs to whatever is reading the JSON.
+    apart = args.quiet or getattr(args, "json", False)
+    try:
+        log_path = logging_setup.configure(
+            args.log_file, verbose=args.verbose, quiet=args.quiet,
+            console=_error_console() if apart else console,
+        )
+    except OSError as exc:
+        _error_console().print(
+            f"[bold red]error:[/bold red] could not write the log: {escape(str(exc))}"
+        )
+        return 2
     if log_path is not None:
         # Only when there is a file to put it in: the banner is for the record,
         # not for the console, which the user is already looking at.
@@ -1165,16 +1286,24 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args, console)
     except WinMigrateError as exc:
-        console.print(f"[bold red]error:[/bold red] {exc}")
-        log.error("%s", exc, exc_info=True)
+        _error_console().print(f"[bold red]error:[/bold red] {escape(str(exc))}")
+        # The details are for the log. On the console they buried the one
+        # sentence that says what to do under a page of Python.
+        log.error("%s", exc, exc_info=True, extra=logging_setup.FILE_ONLY)
         return 2
     except KeyboardInterrupt:
-        console.print("\n[yellow]interrupted; nothing was written[/yellow]")
+        said = INTERRUPTED.get(args.command, "interrupted; nothing was written")
+        _error_console().print(f"\n[yellow]{said}[/yellow]")
         return 130
+    except OSError as exc:
+        # A file that is not there, a drive that is full or was pulled out.
+        _error_console().print(f"[bold red]error:[/bold red] {escape(str(exc))}")
+        log.error("%s", exc, exc_info=True, extra=logging_setup.FILE_ONLY)
+        return 2
     except UnicodeEncodeError as exc:
         # The console's code page cannot represent something being printed --
         # a path or an application name from another script, typically.
-        log.error("console encoding failure", exc_info=True)
+        log.error("console encoding failure", exc_info=True, extra=logging_setup.FILE_ONLY)
         sys.stderr.write(
             "error: this console cannot display some of the characters in the "
             f"output ({exc.encoding}).\n"

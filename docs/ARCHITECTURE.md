@@ -83,6 +83,7 @@ winmigrate/
   reinstall.py       the reinstall artifacts, and running winget/Office setup
   report.py          rich rendering of the preview, capture and restore reports
   errors.py          exception hierarchy
+  unpacked.py        the folder a one-file build unpacks into: old ones, safety
   gui/
     app.py           the window: pages, widgets and the two background workers
     wizard.py        which page follows which, and when the button works
@@ -390,7 +391,7 @@ Two rules keep the numbers honest:
 | 2 | VSS for locked files, resume, space pre-check, long-path handling, restore report | **shipped** (VSS untested on real Windows) |
 | 3 | App inventory + `winget import`; Office detect + ODT reinstall | **shipped** (untested against real winget/Office) |
 | 4 | Dev config, game launchers, and browser profiles + sign-in/sync detection **shipped**; the browser password-export handoff, Wi-Fi, printers, env vars, fonts, Outlook next | in progress |
-| 5 | Exclusion presets **shipped** and config-file presets; files-only polish, optional GUI still to come | in progress |
+| 5 | Exclusion presets **shipped** and config-file presets; the window (`WinMigrate.exe`) **shipped**; files-only polish still to come | in progress |
 
 ## Why the payload is encrypted in chunks
 

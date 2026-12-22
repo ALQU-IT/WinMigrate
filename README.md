@@ -9,19 +9,33 @@ never uploads anything, and anything Windows deliberately gates behind human
 authentication — account sign-ins, licence activation, password import — it
 prepares for you and hands over, with instructions. It never impersonates you.
 
-> **Status: phases 1–3.** `scan`, `capture`, `inspect`, `restore` and
-> `reinstall` all work: encryption, integrity checking, a space pre-check,
-> shadow copies, a resumable restore, an installed-software inventory with
-> winget reinstall, and Office detection with a matching ODT configuration.
-> Developer credentials travel encrypted-only, games installed through a launcher
-> are recognised as such, and browser profiles plus a browser-driven password
-> handoff are in, along with Wi-Fi (opt-in), printers, mapped drives, environment
-> variables, fonts and Outlook. Polish and an optional GUI are what's left; see
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+## Get it
 
-## Install
+Download `WinMigrate.exe` from the
+[latest release](https://github.com/ALQU-IT/WinMigrate/releases/latest), copy it
+to a USB drive or anywhere else, and start it. It is one file, needs no Python
+and no installation, and opens a window that walks you through a backup on the
+old computer and a restore on the new one.
 
-Requires Python 3.11+ and Windows.
+`winmigrate-cli.exe`, beside it on the same page, is the command line described
+under [Use](#use). It is optional: the window does not need it. Where this page
+writes `winmigrate`, type `.\winmigrate-cli.exe`.
+
+The downloads are not code-signed yet, so Windows may show "Windows protected
+your PC" the first time. `SHA256SUMS.txt` on the release page lets you check that
+a download is the file that was built:
+
+```powershell
+Get-FileHash .\WinMigrate.exe
+```
+
+The build number is under Properties > Details of either file, in
+`winmigrate --version`, and on the first lines of every log. Quote it when
+something goes wrong.
+
+## Install from source
+
+Requires Windows and Python 3.11 or newer.
 
 ```powershell
 py -3.11 -m pip install -e .
@@ -58,6 +72,14 @@ winmigrate restore mypc.dat -n       # show what a restore would do
 winmigrate restore mypc.dat          # put it back on the new machine
 winmigrate reinstall <restore-folder>  # show the software reinstall plan
 ```
+
+`scan` and `inspect` take `--json`, which prints the JSON and nothing else;
+warnings and errors go to the error stream. `capture --save-plan FILE` keeps the
+plan of the backup it makes.
+
+A command ends with exit code 0 when everything worked, 3 when it finished but
+something is missing (a file that could not be read or restored, a program that
+did not install), and 1 or 2 when it could not do what was asked.
 
 Capture prompts for a passphrase and asks before writing. There is no
 `--passphrase` flag: a passphrase on a command line lands in shell history and
@@ -271,9 +293,10 @@ The window is meant to be the way this is used, so it behaves like a Windows
 program rather than a script: it declares itself DPI-aware (without which, on
 the 125% and 150% displays most laptops now ship with, every letter is drawn
 small and then bitmap-stretched into a blur — worst for exactly the people who
-set 150% in order to read the screen), it honours the Windows text-size setting
-in its own text, it opens in the middle of the screen, Enter moves on and Escape
-backs out, and it has its own icon in the title bar, the taskbar and the
+set 150% in order to read the screen), its spacing grows along with its letters
+and it never opens larger than the screen, it honours the Windows text-size setting
+in its own text, it opens in the middle of the screen, Enter moves on, Escape
+and the X ask before stopping work that is under way, and it has its own icon in the title bar, the taskbar and the
 download. The icon is drawn in code at every size it is needed at, so the
 16-pixel one is drawn at 16 pixels rather than being a shrunken photograph of a
 bigger one.
@@ -373,6 +396,22 @@ which key you need, useless to anyone else.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full boundary and the
 principles the code enforces, and [docs/manifest-schema.md](docs/manifest-schema.md)
 for the bundle and manifest format.
+
+## Code signing policy
+
+The downloads are not signed yet. WinMigrate intends to apply for free code
+signing by [SignPath.io](https://about.signpath.io/) with a certificate from the
+[SignPath Foundation](https://signpath.org/), under these rules:
+
+* Only `WinMigrate.exe` and `winmigrate-cli.exe` are signed, and only when GitHub
+  Actions built them from this repository
+  ([build-exe.yml](.github/workflows/build-exe.yml)).
+* Every signature is approved by hand.
+* Committer, reviewer and approver: [ALQU-IT](https://github.com/ALQU-IT).
+
+**Privacy.** WinMigrate sends no data to its authors and has no telemetry. A
+backup is a file on a disk you choose. Installing programs, or checking whether
+one is available, runs Microsoft's `winget`, which contacts its own sources.
 
 ## Development
 

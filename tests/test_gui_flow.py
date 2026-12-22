@@ -1903,8 +1903,10 @@ def test_a_page_is_never_skipped_because_its_check_had_not_finished(
     wizard._show(Step.SCANNING)
     assert pump(wizard) == "scanned"
 
+    # The scan asked already, so the page does not have to stop to do it.
+    assert wizard.credential_entries == []
     # Nothing cached: the page has to ask before it may be skipped.
-    assert wizard.credential_entries is None
+    wizard.credential_entries = None
     asked: list[str] = []
     monkeypatch.setattr(
         credentials_mod, "list_credentials",
@@ -2508,24 +2510,6 @@ def test_nothing_is_restarted_when_everything_was_already_here(
     assert "0 of 1 program(s) installed, 1 already here" in (
         wizard.restore_done_text.cget("text")
     )
-
-
-def test_a_missing_console_build_is_said_rather_than_installing_nothing_quietly(
-    monkeypatch, bundle: Path, tmp_path: Path
-):
-    from winmigrate import reinstall as reinstall_mod
-    from winmigrate.gui import elevate
-
-    monkeypatch.setattr(elevate, "is_windows", lambda: True)
-    monkeypatch.setattr(elevate, "is_elevated", lambda: False)
-    monkeypatch.setattr(reinstall_mod, "helper_command", lambda *a, **k: None)
-    wizard = _finished_restore(monkeypatch, bundle, tmp_path)
-    _with_software(wizard, tmp_path, ["Mozilla.Firefox"])
-
-    wizard._show(Step.INSTALLING)
-    assert pump(wizard, until=("installed", "install-failed")) == "installed"
-
-    assert "winmigrate-cli.exe is missing" in wizard.restore_done_text.cget("text")
 
 
 def test_a_standard_account_is_not_restarted_as_the_administrator(monkeypatch):

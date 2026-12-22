@@ -11,4 +11,19 @@ Design principles that the code is expected to uphold (see docs/ARCHITECTURE.md)
 """
 
 __version__ = "0.1.0"
-__all__ = ["__version__"]
+
+try:
+    # Written by build_assets.py when an executable is built, and not in the
+    # repository. The version changes when somebody bumps it; two downloads a
+    # week apart both said 0.1.0 and nothing could tell them apart.
+    from ._build import BUILD as __build__
+except ImportError:
+    __build__ = ""
+
+
+def version_text() -> str:
+    """The version as a person should quote it: ``0.1.0 (build 115)``."""
+    return f"{__version__} (build {__build__})" if __build__ else __version__
+
+
+__all__ = ["__build__", "__version__", "version_text"]

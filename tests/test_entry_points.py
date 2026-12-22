@@ -191,3 +191,28 @@ def test_a_path_without_a_space_is_given_bare(monkeypatch, tmp_path):
     assert " " not in str(folder), "the fixture itself must be space-free for this test"
     command = reinstall.console_command()
     assert command == str(folder / reinstall.CONSOLE_BUILD)
+
+
+def test_the_window_runs_its_own_install_request_as_a_helper(monkeypatch, tmp_path):
+    """WinMigrate.exe downloaded on its own: there is no console build to
+    elevate, so the elevated copy of the window has to do the installing."""
+    opened: list = []
+    ran: list = []
+    monkeypatch.setattr(gui_entry, "run_as_helper", lambda argv: ran.append(argv) or 0)
+    window = tmp_path / "WinMigrate.exe"
+    window.write_bytes(b"MZ")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(window))
+
+    executable, arguments = reinstall.helper_command(
+        tmp_path / "winget-import.json", tmp_path / "results.jsonl"
+    )
+    assert Path(executable).name == "WinMigrate.exe"
+    assert gui_entry.main(arguments, opener=lambda options: opened.append(options) or 0) == 0
+    assert ran == [arguments] and opened == []
+
+
+def test_a_log_file_survives_the_trip_through_administrator_mode(tmp_path):
+    arguments = elevate.arguments_for({"log_file": str(tmp_path / "x.log")})
+    options, _ = gui_entry._window_arguments(arguments)
+    assert options["log_file"] == str(tmp_path / "x.log")
