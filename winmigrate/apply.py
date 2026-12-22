@@ -349,7 +349,7 @@ def apply_environment(record: dict[str, Any], env=None) -> list[Result]:
             Result("env", name, Outcome.APPLIED if written else Outcome.FAILED)
         )
 
-    if any(r.outcome is Outcome.APPLIED for r in results):
+    if touches_machine(env) and any(r.outcome is Outcome.APPLIED for r in results):
         _broadcast_environment_change()
     return results
 
