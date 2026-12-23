@@ -688,3 +688,58 @@ def test_drives_are_mapped_by_this_process_when_it_is_not_elevated(go):
     from winmigrate.util import process
 
     assert apply_mod.desktop_runner(go.env) is process.run
+
+
+VISUAL_STUDIO = "Microsoft.VisualStudio.2022.Community"
+
+
+def studio_folder(tmp_path: Path, entry: dict) -> Path:
+    software = {
+        "winget_export": {"Sources": [{"Packages": [{"PackageIdentifier": VISUAL_STUDIO}],
+                                       "SourceDetails": {"Name": "winget"}}]},
+        "applications": [], "visual_studio": [entry, "junk", {"winget_id": None}],
+    }
+    manifest = {"items": [{"id": "software:inventory", "category": "software", "kind": "record",
+                           "record": software}]}
+    return reinstall.write_artifacts(manifest, tmp_path).directory
+
+
+def test_visual_studio_comes_back_with_its_workloads(tmp_path: Path):
+    folder = studio_folder(tmp_path, {
+        "winget_id": VISUAL_STUDIO,
+        "components": ["Microsoft.VisualStudio.Workload.NativeDesktop", '" & calc', 5],
+    })
+    configuration = folder / f"{VISUAL_STUDIO}.vsconfig"
+    assert json.loads(configuration.read_text(encoding="utf-8")) == {
+        "version": "1.0", "components": ["Microsoft.VisualStudio.Workload.NativeDesktop"]}
+
+    commands: list[list[str]] = []
+    (result,) = reinstall.install_packages(
+        [package(VISUAL_STUDIO)], lambda command, timeout=0: commands.append(command)
+        or CommandResult(command, 0), flags=(), folder=folder)
+    (command,) = commands
+    override = command[command.index("--override") + 1]
+    assert str(configuration) in override and "--quiet --wait" in override
+    assert result.outcome == "installed" and not result.detail
+
+
+def test_a_workload_that_is_gone_does_not_cost_visual_studio(tmp_path: Path):
+    folder = studio_folder(tmp_path, {"winget_id": VISUAL_STUDIO, "components": ["Old.Part"]})
+    (result,) = reinstall.install_packages(
+        [package(VISUAL_STUDIO)], lambda command, timeout=0: CommandResult(
+            command, 0x8A150006 if "--override" in command else 0), flags=(), folder=folder)
+    assert result.outcome == "installed" and "Visual Studio Installer" in result.detail
+
+
+def test_an_older_backup_says_that_the_workloads_are_missing(tmp_path: Path):
+    """It was installed as a bare editor, and reported as simply installed."""
+    (result,) = reinstall.install_packages(
+        [package(VISUAL_STUDIO)], lambda command, timeout=0: CommandResult(command, 0),
+        flags=(), folder=tmp_path)
+    assert "workloads" in result.detail
+
+
+@pytest.mark.parametrize("name", ["../../evil", "Microsoft.VisualStudio.2022.Community/x", "Git.Git"])
+def test_only_visual_studio_names_a_configuration(tmp_path: Path, name):
+    folder = studio_folder(tmp_path, {"winget_id": name, "components": ["A.B"]})
+    assert not list(tmp_path.rglob("*.vsconfig")) and folder.is_dir()
