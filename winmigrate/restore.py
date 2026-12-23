@@ -308,9 +308,12 @@ def restore(
                 _apply_settings(report, destination, options.items)
                 _settle_followups(report)
             try:
-                passwordcleanup.after_restore(
-                    report, destination, report.settings_env or settings_environment(destination)
-                )
+                # Unpacked into some other folder, the files are left to whoever
+                # asked for that, like the settings.
+                if is_profile(destination):
+                    passwordcleanup.after_restore(
+                        report, destination, settings_environment(destination)
+                    )
             except Exception:  # noqa: BLE001 -- the restore itself already succeeded
                 log.warning("could not see to the password files", exc_info=True)
     report.duration_seconds = time.monotonic() - started

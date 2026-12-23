@@ -129,3 +129,29 @@ def test_the_script_is_readable_by_windows_powershell_and_never_opens_the_store(
     # The only files it reads are its own state and the restored password files.
     reads = re.findall(r"(?:Get-Content|Get-FileHash|OpenRead|ReadAll\w+)[^\n]*", script)
     assert len(reads) == 2 and "$statePath" in reads[0] and "$file.path" in reads[1]
+
+
+@pytest.mark.parametrize("own_profile", [True, False])
+def test_only_a_restore_into_a_profile_leaves_a_task_behind(tmp_path: Path, monkeypatch, own_profile):
+    """Unpacking a backup into a folder must not schedule anything on this PC."""
+    from winmigrate import capture as capture_mod
+    from winmigrate.config import ScanConfig
+    from winmigrate.scan import run_scan
+
+    root = tmp_path / "old"
+    (root / "Documents").mkdir(parents=True)
+    env = Environment.fixture(root, {})
+    config = ScanConfig(profile_root=root, include_software=False)
+    bundle = tmp_path / "b.dat"
+    capture_mod.capture(
+        run_scan(config, env),
+        capture_mod.CaptureOptions(output=bundle, passphrase="made up phrase", use_vss=False),
+        config, env,
+    )
+    asked = []
+    monkeypatch.setattr(restore_mod, "is_profile", lambda _: own_profile)
+    monkeypatch.setattr(passwordcleanup, "after_restore", lambda *_: asked.append(1))
+    restore_mod.restore(restore_mod.RestoreOptions(
+        bundle=bundle, passphrase="made up phrase", destination=tmp_path / "new",
+        apply_settings=False))
+    assert bool(asked) is own_profile
