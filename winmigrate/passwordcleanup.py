@@ -32,7 +32,7 @@ from xml.sax.saxutils import escape
 
 from . import passwords
 from .platform_win import Environment
-from .util import hashing, process
+from .util import hashing
 
 log = logging.getLogger(__name__)
 
