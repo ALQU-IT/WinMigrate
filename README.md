@@ -130,9 +130,19 @@ are skipped — matching by content, not by size.
 Desktop, Documents, Pictures and the rest go where *this* Windows keeps them,
 which with OneDrive's folder backup on is not the profile folder itself; the
 report names the ones that went elsewhere. Settings that name the old user
-folder are rewritten to the new one. Shortcuts and the programs' own files in
-AppData are copied as they are, so one of those can still name the old folder
-when the user name changed.
+folder are rewritten to the new one. The programs' own files in AppData are
+copied as they are, so one of those can still name the old folder when the user
+name changed.
+
+A program is often in another folder on the new machine. Shortcuts on the
+desktop, in the Startup folder and on the taskbar, and the programs that start
+when you sign in, are pointed at where it is now, going by its own Start menu
+shortcut. A taskbar pin whose program did not install is left off.
+
+A Chromium browser that has already been used on this computer (Edge nearly
+always has) gets the old profile whole: the one that is here is moved to
+`WinMigrate-Replaced\`, except for the passwords and cookies saved on this
+computer, which stay. While the browser is running its profile is left alone.
 
 Close the browsers and Outlook before restoring. Their profiles are the files
 being put back, they rewrite them on their own schedule, and half a database

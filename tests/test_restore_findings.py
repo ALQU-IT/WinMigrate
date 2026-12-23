@@ -604,9 +604,11 @@ def test_stop_works_while_waiting():
     assert [r.outcome for r in results] == ["stopped"]
 
 
-def test_a_package_that_refuses_administrators_is_installed_as_the_user():
+@pytest.mark.parametrize("code", [reinstall.PROHIBITS_ELEVATION, 0x8A15007D])
+def test_a_package_that_refuses_administrators_is_installed_as_the_user(code):
+    """The second is winget's own, for portable programs: FFmpeg and Roblox."""
     def winget(command, timeout=0):
-        return CommandResult(command, reinstall.PROHIBITS_ELEVATION)
+        return CommandResult(command, code)
 
     asked: list[list[str]] = []
     (result,) = reinstall.install_packages(

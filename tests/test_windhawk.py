@@ -176,7 +176,7 @@ def test_a_cli_backup_waits_for_a_windhawk_that_can_read_it(tmp_path: Path):
 
     result = apply_mod.apply_windhawk(archive, env=env, runner=runner)
 
-    assert result.outcome is apply_mod.Outcome.SKIPPED and "update Windhawk" in result.detail
+    assert result.outcome is apply_mod.Outcome.SKIPPED and "install Windhawk 2" in result.detail
     assert runner.ran == []
     assert not (archive.parent / apply_mod.WINDHAWK_DONE).exists()
 

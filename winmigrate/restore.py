@@ -29,6 +29,7 @@ from typing import Any
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import browserswap
 from . import bundle as bundle_mod
 from . import keepawake
 from . import manifest as manifest_mod
@@ -111,6 +112,8 @@ class RestoreReport:
     #: Files that were replaced, and the folder the old ones were moved to.
     replaced: int = 0
     replaced_dir: Path | None = None
+    #: Browser profiles already used here, moved there whole.
+    replaced_profiles: list[str] = field(default_factory=list)
     #: Files the backup does not hold whole: left out, or marked as damaged.
     damaged: list[str] = field(default_factory=list)
     #: Files a damaged backup no longer holds at all, not even their names.
@@ -206,6 +209,8 @@ class _Run:
     seen: set[str] = field(default_factory=set)
     #: Archive names that cannot be compared with the backup's record.
     unverifiable: set[str] = field(default_factory=set)
+    #: The browser profiles, which go back whole. See browserswap.
+    browsers: browserswap.Swaps = field(default_factory=lambda: browserswap.Swaps(""))
 
     def check_cancelled(self) -> None:
         if self.cancel is not None and self.cancel.is_set():
@@ -260,7 +265,10 @@ def restore(
                 "pass --no-space-check to try anyway."
             )
     prefixes = _selected_prefixes(options, bundle_path)
-    run = _Run(options, report, destination, folders, cancel)
+    run = _Run(
+        options, report, destination, folders, cancel,
+        browsers=browserswap.Swaps(browserswap.backup_id(bundle_path)),
+    )
     padded = _damaged_members(listing)
 
     with keepawake.KeepAwake("restore"):
@@ -287,6 +295,8 @@ def restore(
         if options.salvage:
             _find_what_is_lost(run, prefixes)
         _check_digests(run)
+        if not options.dry_run:
+            browserswap.finish(run.browsers)
         _summarise(report)
         _collect_followups(report)
         run.check_cancelled()  # the last moment: settings are put back in one go
@@ -486,23 +496,15 @@ def programs_to_close(manifest: dict[str, Any], wanted: tuple[str, ...] = ()) ->
     return sorted(names)
 
 
-#: Files a Chromium profile writes the first time the browser is opened. Any
-#: one of them in the destination means the browser has been run there.
-FIRST_RUN_FILES = ("Preferences", "History", "Bookmarks", "Web Data")
-
-
 def profiles_already_here(
     manifest: dict[str, Any], destination: Path, wanted: tuple[str, ...] = ()
 ) -> list[str]:
-    """Browser profiles this restore would put back over ones already in use.
+    """Browser profiles this restore would put back in place of ones already in use.
 
-    A restore keeps files that are already there unless told to replace them,
-    which is the right rule for documents and the wrong result for a browser
-    that has been opened on the new machine. Opening it -- and Edge comes with
-    Windows and usually has been, if only to get past its welcome page --
-    writes its own Preferences, History and the rest into the profile folder.
-    Those are then kept, the old machine's are left out, and the profile comes
-    back half: bookmarks perhaps, settings and history not.
+    Opening a browser on the new machine -- and Edge comes with Windows and
+    usually has been, if only to get past its welcome page -- makes a profile
+    there. It is moved aside as a whole (see :mod:`winmigrate.browserswap`), and
+    somebody who has been using it should hear that before it happens.
 
     Returns the titles of the affected profiles, for a warning. Asked of the
     manifest rather than the sidecar: browser profiles are encrypted-only, and
@@ -524,7 +526,7 @@ def profiles_already_here(
         folder = _target_for(str(archive_path), destination)
         if folder is None:
             continue
-        if any((folder / name).exists() for name in FIRST_RUN_FILES):
+        if browserswap.in_use(folder):
             title = str(item.get("title") or item.get("id") or "a browser profile")
             found.append(title)
     return sorted(found)
@@ -781,6 +783,14 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
                 record, _restored_wallpaper(record, destination), env=env
             ))
 
+    def shortcuts() -> None:
+        later = bool(getattr(artifacts, "winget_import", None))
+        applied.extend(
+            result for result in apply_mod.repair_shortcuts(env, destination, old_profile)
+            # What is missing now may be about to be installed.
+            if not (later and result.outcome is apply_mod.Outcome.SKIPPED)
+        )
+
     def layout() -> None:
         taskbar = records.get("shell:taskbar")
         results = apply_mod.apply_shell_layout(
@@ -823,6 +833,7 @@ def _apply_settings(report: RestoreReport, destination: Path, wanted: tuple[str,
         ("Windhawk mods", windhawk),
         ("program settings", app_registry),
         ("the desktop background", wallpaper),
+        ("shortcuts", shortcuts),
         # Last, because it ends by restarting Explorer, and Explorer reads the
         # taskbar's and the desktop's settings only when it starts. Restarted
         # before the rest were written, it showed the new machine's own.
@@ -1034,6 +1045,10 @@ def _restore_one(info, stream, run: _Run, padded: bool) -> str | None:
         run.unverifiable.add(info.name)
         report.failures.append((info.name, "Windows does not allow a file of this name"))
         return None
+    swap = _browser_profile(info.name, run)
+    if swap is not None and not swap.clear:
+        run.unverifiable.add(info.name)
+        return target.name
     if _is_start_layout(info.name):
         # Never straight over the one here: whether it may be used at all
         # depends on the Windows release. See apply._put_back_start_menu.
@@ -1143,6 +1158,39 @@ def _restore_one(info, stream, run: _Run, padded: bool) -> str | None:
     return target.name
 
 
+def _browser_profile(archive_name: str, run: _Run) -> browserswap.Swap | None:
+    """The browser profile this file is part of, with the way cleared for it.
+
+    Decided once per profile, at its first file: a profile already used on this
+    machine is moved aside whole, unless it is the one an earlier run of this
+    same restore put there.
+    """
+    root = browserswap.profile_root(archive_name)
+    if root is None or run.options.dry_run:
+        return None
+    swap = run.browsers.known.get(root)
+    if swap is not None:
+        return swap
+    target = _target_for(root, run.destination, run.folders)
+    if target is None:
+        return None
+    swap = run.browsers.known[root] = browserswap.Swap(root, target)
+    if not browserswap.in_use(target) or browserswap.came_from(target) == run.browsers.backup:
+        return swap
+    aside = _target_for(root, _replaced_folder(run))
+    browserswap.make_way(swap, aside)
+    if swap.clear:
+        run.report.replaced_profiles.append(str(target))
+    else:
+        run.report.failures.append((
+            str(target),
+            "this browser profile could not be moved out of the way, most likely because the "
+            "browser is running, and was left as it is; close the browser (also in the "
+            "notification area) and restore again",
+        ))
+    return swap
+
+
 def _keep(run: _Run, info, target: Path) -> str:
     """The person's own version stays, so the backup's cannot be checked."""
     run.unverifiable.add(info.name)
@@ -1196,11 +1244,7 @@ def _set_aside(target: Path, archive_name: str, run: _Run) -> Path:
     the person finds out what it meant afterwards. So nothing is overwritten:
     the old file goes to a folder of its own, under the path it came from.
     """
-    folder = run.report.replaced_dir
-    if folder is None:
-        folder = run.destination / REPLACED_DIR / time.strftime("%Y%m%d-%H%M%S")
-        run.report.replaced_dir = folder
-    kept = _target_for(archive_name, folder)
+    kept = _target_for(archive_name, _replaced_folder(run))
     if kept is None:  # pragma: no cover -- the same name was accepted just now
         raise OSError("no place to keep the file being replaced")
     _make_folder(kept.parent)
@@ -1208,6 +1252,15 @@ def _set_aside(target: Path, archive_name: str, run: _Run) -> Path:
     shutil.move(pathutil.extended(target), pathutil.extended(kept))
     run.report.replaced += 1
     return kept
+
+
+def _replaced_folder(run: _Run) -> Path:
+    """Where this restore keeps what it replaces. Made when something needs it."""
+    if run.report.replaced_dir is None:
+        run.report.replaced_dir = (
+            run.destination / REPLACED_DIR / time.strftime("%Y%m%d-%H%M%S")
+        )
+    return run.report.replaced_dir
 
 
 def _make_folder(folder: Path) -> None:
@@ -1336,6 +1389,15 @@ def _summarise(report: RestoreReport) -> None:
             f"{humanize.count(len(report.damaged), 'file')} in this backup "
             f"{'is' if len(report.damaged) == 1 else 'are'} damaged",
             f"{names(report.damaged)}. Copy them again from the old machine if you can",
+        ))
+    if report.replaced_profiles:
+        count = len(report.replaced_profiles)
+        report.notes.append(Note(
+            Severity.INFO,
+            f"{humanize.count(count, 'browser profile')} already used on this computer "
+            f"{'was' if count == 1 else 'were'} replaced; the old "
+            f"{'one is' if count == 1 else 'ones are'} kept",
+            str(report.replaced_dir),
         ))
     if report.replaced:
         report.notes.append(Note(

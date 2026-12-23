@@ -3113,22 +3113,18 @@ class WinMigrateWizard:
         return "break"
 
     def _profiles_in_use_warning(self) -> list[str]:
-        """Warn when a browser here has already been used, and what that costs.
+        """Say when a browser here has already been used, and what happens to that.
 
-        Files already on this machine are kept unless "Replace" is ticked. For a
-        browser that has been opened here -- Edge nearly always has -- that
-        keeps its fresh settings and history in place of the old ones, and the
-        profile comes back only in part. Said here, before the restore, because
-        afterwards the only symptom is a browser that is not quite as it was,
-        with nothing to say why.
+        The profile that is here is moved aside and the old one takes its place,
+        whatever "Replace" says: a profile kept file by file is half of each.
+        Somebody who has been using this browser should know before the restore.
 
-        Not said when it does not apply: on a practice run nothing is written,
-        and with Replace ticked the old profile's files do go back.
+        Not said on a practice run, which writes nothing.
         """
         from ..restore import profiles_already_here  # noqa: PLC0415
 
         raw = self.destination_var.get().strip()
-        if not raw or self.dry_run_var.get() or self.overwrite_var.get():
+        if not raw or self.dry_run_var.get():
             return []
         try:
             in_use = profiles_already_here(
@@ -3140,14 +3136,14 @@ class WinMigrateWizard:
         if not in_use:
             return []
         named = ", ".join(in_use)
+        one = len(in_use) == 1
         return [
             "",
-            f"\u26a0 {named} {'has' if len(in_use) == 1 else 'have'} already been "
-            "used on this computer. Because files already here are kept, part of "
-            "the old profile will not come back \u2014 usually its settings and "
-            "history. To bring all of it back, tick 'Replace files that are "
-            "already here and differ' above. That applies to everything in this "
-            "restore, not only the browser.",
+            f"\u26a0 {named} {'has' if one else 'have'} already been used on this "
+            f"computer. The {'profile' if one else 'profiles'} from here will be moved to "
+            "the WinMigrate-Replaced folder, and the old computer's put in "
+            f"{'its' if one else 'their'} place. To keep what is here, go back and "
+            f"untick {'it' if one else 'them'}.",
         ]
 
     def _record_ids(self) -> set[str]:
@@ -3409,6 +3405,8 @@ class WinMigrateWizard:
         return wanted, len(wanted) == len(everything)
 
     def _start_install(self) -> None:
+        from .. import reinstall as reinstall_mod  # noqa: PLC0415
+
         artifacts = self._software_to_install()
         if artifacts is None:
             self.events.put(("installed", None))
@@ -3428,6 +3426,12 @@ class WinMigrateWizard:
             "installing software from %s: %s", import_file,
             "all of it" if everything else f"{len(wanted)} chosen program(s)",
         )
+        if not everything:
+            chosen = {package.identifier for package in wanted}
+            log.info("not selected: %s", ", ".join(
+                package.identifier for package in reinstall_mod.packages(import_file)
+                if package.identifier not in chosen
+            ))
         threading.Thread(
             target=self._install_worker, args=(import_file, wanted, everything), daemon=True,
         ).start()
@@ -4363,9 +4367,10 @@ class WinMigrateWizard:
             self.restore_detail.configure(text=str(title))
         elif kind == "restored":
             log.info(
-                "restore finished: %s files (%s), %s kept, %s failed, in %s",
+                "restore finished: %s files (%s), %s already the same, %s kept, %s failed, in %s",
                 payload.restored_files,
                 humanize.bytes_(payload.restored_bytes),
+                payload.skipped_existing,
                 payload.kept_existing,
                 len(payload.failures),
                 humanize.duration(payload.duration_seconds),

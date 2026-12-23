@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from winmigrate import apply as apply_mod
 from winmigrate.apply import Outcome
 from winmigrate.models import Category, Kind
@@ -188,3 +190,32 @@ def test_the_widgets_button_is_left_to_windows():
     ]
     assert written == {"HideFileExt": 0}
     assert "TaskbarDa" in result.detail
+
+
+@pytest.mark.parametrize(("answer", "outcome"), [
+    (True, "applied"), (False, "failed"), (OSError("no such export"), "failed"),
+])
+def test_the_accent_colour_is_chosen_and_not_only_written(tmp_path, monkeypatch, answer, outcome):
+    """The grey was in the registry, and everything stayed blue."""
+    def choose(colour):
+        chosen.append(colour)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    chosen: list[int] = []
+    monkeypatch.setattr(apply_mod, "touches_machine", lambda env: True)
+    monkeypatch.setattr(apply_mod, "_choose_accent_colour", choose)
+    monkeypatch.setattr(apply_mod, "_tell_windows_now", lambda env, captured: None)
+    (result,) = apply_mod.apply_personalization(
+        {"settings": {"accent_colour": {"AccentColor": 0xFF484A4C}}},
+        Environment.fixture(tmp_path, {}),
+    )
+    assert chosen == [0xFF484A4C] and result.outcome.value == outcome
+
+
+def test_a_made_up_machine_leaves_the_real_colours_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(apply_mod, "_choose_accent_colour", lambda colour: 1 / 0)
+    (result,) = apply_mod.apply_personalization(
+        {"settings": {"accent_colour": {"AccentColor": 1}}}, Environment.fixture(tmp_path, {}))
+    assert result.outcome.value == "applied"

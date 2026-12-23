@@ -7,7 +7,7 @@ installer, writes no registry value, applies no settings and never reads the
 real profile. The one thing it does to the machine is ask Windows for shadow
 copies, which WinMigrate removes itself; the last backup check proves that.
 
-The checks that need the finished program run the two executables. The two
+The checks that need the finished program run the two executables. The ones
 that cannot be reached from outside import the package beside this script.
 """
 
@@ -247,6 +247,52 @@ class Check:
             raise AssertionError(f"nothing was salvaged:\n{said}")
         return f"{len(sound)} of 6 photos came back\n{_tail(said)}"
 
+    def shortcuts(self) -> str:
+        """Windows' own shortcut object is the judge of ours."""
+        import json  # noqa: PLC0415
+
+        from winmigrate import shortcuts  # noqa: PLC0415
+
+        folder = self.work / "shortcuts"
+        old, new = folder / "old it's here" / "tool.exe", folder / "new \u6e38" / "tool.exe"
+        for program in (old, new):
+            program.parent.mkdir(parents=True)
+            program.write_bytes(b"MZ")
+        link = folder / "Tool.lnk"
+        quoted = {name: str(path).replace("'", "''") for name, path in
+                  {"link": link, "old": old}.items()}
+        made = process.powershell(
+            f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{quoted['link']}'); "
+            f"$s.TargetPath = '{quoted['old']}'; $s.Arguments = '--one \"two three\"'; $s.Save()")
+        if not made.ok:
+            raise AssertionError(f"no shortcut to test with: {made.summary()}")
+        found = shortcuts.read(link)
+        if found is None or Path(found.target) != old or found.arguments != '--one "two three"':
+            raise AssertionError(f"read as {found}")
+        old.unlink()
+        answer = process.powershell(shortcuts.retarget_script(link, str(new)))
+        found = shortcuts.read(link)
+        if not answer.ok or Path(found.target) != new or found.arguments != '--one "two three"':
+            raise AssertionError(f"repaired as {found}: {answer.summary()}")
+
+        # And everything in this PC's Start menu, which is only read.
+        listed = process.powershell(
+            "$w = New-Object -ComObject WScript.Shell; "
+            "ConvertTo-Json -Compress @(Get-ChildItem -LiteralPath "
+            "\"$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\" -Recurse -Filter *.lnk "
+            "| ForEach-Object { @{ path = $_.FullName; "
+            "target = $w.CreateShortcut($_.FullName).TargetPath } })", timeout=120)
+        rows = json.loads(listed.stdout or "[]")
+        read = 0
+        for row in rows:
+            ours = shortcuts.read(Path(row["path"]))
+            target = os.path.expandvars(ours.target) if ours is not None else ""
+            if target:
+                read += 1
+                if target.casefold() != (row["target"] or "").casefold():
+                    raise AssertionError(f"{row['path']}: {target!r}, Windows: {row['target']!r}")
+        return f"{read} of {len(rows)} Start menu shortcuts name a file, all as Windows says"
+
     def as_signed_in_user(self) -> str:
         from winmigrate import winlaunch  # noqa: PLC0415
         from winmigrate.gui import elevate  # noqa: PLC0415
@@ -359,6 +405,7 @@ def main() -> int:
     check.step("files on a second drive get a shadow copy too", check.second_drive)
     check.step("dates, flags, long paths and replaced files", check.restore)
     check.step("a damaged backup gives back what is sound", check.salvage)
+    check.step("shortcuts are read, and repaired, as Windows does it", check.shortcuts)
     check.step("a command can run as the signed-in user", check.as_signed_in_user)
     check.step("stopping while Windows makes the shadow copy", check.cancel)
     check.say(f"{check.failed} failed" if check.failed else "nothing failed")

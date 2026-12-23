@@ -83,6 +83,9 @@ winmigrate/
   presets.py         named exclusion presets (device backups, VM images, ...)
   odt.py             Office Deployment Tool configuration generation
   reinstall.py       the reinstall artifacts, and running winget/Office setup
+  browserswap.py     a browser profile already used here makes way as a whole
+  shortcuts.py       shortcuts whose program is in another place on this machine
+  taskband.py        the taskbar's list of pins, as far as it must be understood
   afterinstall.py    what a restore asks again once the programs are there
   report.py          rich rendering of the preview, capture and restore reports
   errors.py          exception hierarchy

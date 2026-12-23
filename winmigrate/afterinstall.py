@@ -137,8 +137,13 @@ def settle(
         for result in current
     ):
         run("your Windhawk mods", lambda: [apply_mod.apply_windhawk(archive, env=env)])
+    # The programs have brought their own shortcuts by now, which show where each
+    # one is. Before the taskbar, because Explorer reads the pins when it starts.
+    old = str(saved.get("old_profile") or "") or relocate.old_profile(manifest)
+    run("your shortcuts", lambda: apply_mod.repair_shortcuts(
+        env, destination, old, pins=not stash.is_dir()))
     if stash.is_dir():
-        run("the taskbar", lambda: apply_mod.repin_taskbar(stash, env))
+        run("the taskbar", lambda: apply_mod.repin_taskbar(stash, env, destination, old))
     elif any(result.kind == "layout" for result in current):
         run("the taskbar", lambda: [apply_mod.refresh_shell(env)])
     return current

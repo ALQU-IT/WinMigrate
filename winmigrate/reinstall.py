@@ -770,6 +770,10 @@ INSTALL_LOCATION_REQUIRED = 0x8A15005F
 NO_PACKAGE_FOUND = 0x8A150014
 #: The package is per user and refuses to be installed as administrator.
 PROHIBITS_ELEVATION = 0x8A150056
+#: The same refusal from winget itself, for a portable program (FFmpeg, Roblox)
+#: that goes into the user's own folders.
+ADMIN_PROHIBITED = 0x8A15007D
+NOT_AS_ADMINISTRATOR = frozenset({PROHIBITS_ELEVATION, ADMIN_PROHIBITED})
 #: Windows installs one thing at a time, and something else is being installed
 #: -- on a new machine, very often its own first round of updates.
 INSTALLER_BUSY = 0x8A150102
@@ -786,8 +790,11 @@ RESTART_TO_FINISH = frozenset({0x8A150109, 0x8A15010B})
 REASONS = {
     NO_PACKAGE_FOUND: "winget no longer has this package -- it is on the by-hand list",
     INSTALL_LOCATION_REQUIRED: "this package has to be told where to install",
-    PROHIBITS_ELEVATION: "it does not install as administrator; install it yourself, from "
-    "its website or with winget in an ordinary Terminal window",
+    **dict.fromkeys(
+        NOT_AS_ADMINISTRATOR,
+        "it does not install as administrator; install it yourself, from "
+        "its website or with winget in an ordinary Terminal window",
+    ),
     0x8A150008: "its download failed; try again later",
     0x8A150010: "it has no installer for this kind of PC",
     0x8A150011: "its download does not match what winget expects, usually because the "
@@ -983,7 +990,7 @@ def install_packages(
             if retry.present:
                 retry.detail = f"installed into {location}"
             answer = retry
-        if answer.code == PROHIBITS_ELEVATION and as_user is not None:
+        if answer.code in NOT_AS_ADMINISTRATOR and as_user is not None:
             log.info("%s will not install as administrator; trying as the user",
                      package.identifier)
             result = as_user(install_command(package, flags), PACKAGE_TIMEOUT, cancelled)

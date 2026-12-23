@@ -62,6 +62,7 @@ def _chunks(handle, key: bytes, prefix: bytes, digest: bytes) -> Iterator[bytes 
     aead = crypto.AESGCM(key)
     standard = crypto.CHUNK_SIZE + crypto.TAG_SIZE
     index = good = 0
+    unread: list[int] = []  # damaged ones not reported yet
     while True:
         start = handle.tell()
         raw = handle.read(4)
@@ -92,16 +93,24 @@ def _chunks(handle, key: bytes, prefix: bytes, digest: bytes) -> Iterator[bytes 
         index += 1
         if plaintext is not None:
             good += 1
+            for damaged in unread:
+                log.warning("chunk %d of the backup is damaged; stepping over it", damaged)
+            unread.clear()
             yield plaintext
             if final:
                 return
             continue
-        log.warning("chunk %d of the backup is damaged; stepping over it", index - 1)
+        # Said only once something has been read: until then the likelier reason
+        # is a mistyped passphrase, and nothing is damaged at all.
+        unread.append(index - 1)
         if not good and index >= HOPELESS_AFTER:
             break  # a wrong passphrase must not cost a read of the whole file
         handle.seek(start + 4 + standard)
         yield crypto.CHUNK_SIZE
-    if not good:
+    if good:
+        for damaged in unread:
+            log.warning("chunk %d of the backup is damaged; stepping over it", damaged)
+    else:
         raise crypto.DecryptionError(
             "nothing in the backup could be read: the passphrase is wrong, or the "
             "whole file is damaged"

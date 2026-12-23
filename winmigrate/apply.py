@@ -611,22 +611,29 @@ def keep_taskbar_for_later(env, taskbar: dict[str, Any] | None, folder: Path) ->
     return stash
 
 
-def repin_taskbar(stash: Path, env=None) -> list[Result]:
+def repin_taskbar(
+    stash: Path, env=None, destination: Path | None = None, old_profile: str = "",
+    runner=process.powershell,
+) -> list[Result]:
     """Set the taskbar again from what :func:`keep_taskbar_for_later` kept.
 
     A shortcut that has gone is put back; one that is there is left alone,
-    because an installer may just have written a newer one. Then the pin list
-    is written again and Explorer restarted once, so it reads both together.
+    because an installer may just have written a newer one. Each is pointed at
+    its program as it is here, and a pin whose program did not arrive is left
+    out: it would be a blank square. Then the pin list is written again and
+    Explorer restarted once, so it reads both together.
     """
     import json  # noqa: PLC0415
     import shutil  # noqa: PLC0415
 
+    from . import shortcuts  # noqa: PLC0415
     from .scan.shell import PINNED_FOLDER, TASKBAND_KEY, TASKBAND_VALUES  # noqa: PLC0415
 
     if env is None:  # pragma: no cover -- the live path
         from .platform_win import Environment  # noqa: PLC0415
 
         env = Environment.live()
+    destination = destination or env.profile_root
     try:
         record = json.loads((stash / TASKBAND_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -645,6 +652,13 @@ def repin_taskbar(stash: Path, env=None) -> list[Result]:
     except OSError as exc:
         return [Result("layout", "your taskbar", Outcome.FAILED,
                        f"could not put the pinned shortcuts back: {exc}")]
+    # Those just put back name the program where the old machine had it.
+    done = shortcuts.repair(pinned, shortcuts.Programs(env), (old_profile, destination), runner)
+    record, left_off = _without_pins(record, done.missing)
+    record = _with_app_ids(record, stash, pinned)
+    for name in left_off:
+        # Kept in the stash, so that a later install brings the pin back.
+        (pinned / f"{name}.lnk").unlink(missing_ok=True)
     result = _write_blobs(env, TASKBAND_KEY, record, "your taskbar", TASKBAND_VALUES)
     if returned and result.outcome is Outcome.APPLIED:
         result = Result(
@@ -654,7 +668,99 @@ def repin_taskbar(stash: Path, env=None) -> list[Result]:
             + (", ..." if len(returned) > 5 else "") + ")",
         )
     log.info("taskbar set again after the install: %s", result.detail or result.outcome.value)
-    return [result, _restart_explorer(env)]
+    results = [result]
+    if left_off:
+        results.append(Result(
+            "layout", "left off the taskbar", Outcome.SKIPPED,
+            f"{_some(left_off)}: not installed here. Pin it again once it is",
+        ))
+    return [*results, _restart_explorer(env)]
+
+
+def _with_app_ids(record: dict[str, Any], stash: Path, pinned: Path) -> dict[str, Any]:
+    """The taskbar record with the app IDs its shortcuts have here.
+
+    Only where the program's own shortcut has replaced the old machine's.
+    """
+    from . import shortcuts, taskband  # noqa: PLC0415
+    from .scan.shell import _encode, decode  # noqa: PLC0415
+
+    ids = {}
+    for path in stash.glob("*.lnk"):
+        old, new = shortcuts.read(path), shortcuts.read(pinned / path.name)
+        if old and new and new.app_id and new.app_id != old.app_id:
+            ids[path.stem] = new.app_id
+    values = record.get("values")
+    favorites = decode(values.get("Favorites")) if isinstance(values, dict) else None
+    if not ids or not isinstance(favorites, bytes):
+        return record
+    favorites = taskband.with_app_ids(favorites, ids)
+    return {**record, "values": {**values, "Favorites": _encode(favorites)}}
+
+
+def _without_pins(record: dict[str, Any], names: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """The taskbar record without the pins of those shortcuts, and which went."""
+    from . import taskband  # noqa: PLC0415
+    from .scan.shell import _encode, decode  # noqa: PLC0415
+
+    values = record.get("values")
+    if not names or not isinstance(values, dict):
+        return record, []
+    favorites = decode(values.get("Favorites"))
+    resolve = decode(values.get("FavoritesResolve"))
+    if not isinstance(favorites, bytes) or not isinstance(resolve, (bytes, type(None))):
+        return record, []
+    favorites, resolve, removed = taskband.without(favorites, resolve, names)
+    values = {**values, "Favorites": _encode(favorites)}
+    if resolve is not None:
+        values["FavoritesResolve"] = _encode(resolve)
+    return {**record, "values": values}, removed
+
+
+def repair_shortcuts(
+    env, destination: Path, old_profile: str = "", runner=process.powershell, pins: bool = True
+) -> list[Result]:
+    """Point shortcuts at the programs as they are on this machine.
+
+    On the desktop, in the Startup folder, and behind the taskbar's pins. See
+    :mod:`winmigrate.shortcuts`. Says something only about what it changed, and
+    about pins that still start nothing: a desktop full of old shortcuts is the
+    person's own, but a blank square on the taskbar looks like a fault.
+
+    ``pins`` is off when :func:`repin_taskbar` is about to see to those.
+    """
+    from . import shortcuts  # noqa: PLC0415
+    from .scan.shell import PINNED_FOLDER  # noqa: PLC0415
+    from .scan.startup import startup_path  # noqa: PLC0415
+
+    programs = shortcuts.Programs(env)
+    moved = (old_profile, destination)
+    results = []
+    folders = [
+        (env.known_folder("desktop"), "on the desktop"),
+        (startup_path(env), "in the Startup folder"),
+    ]
+    if pins:
+        folders.append(
+            (env.appdata_roaming().joinpath(*PINNED_FOLDER, "TaskBar"), "on the taskbar"))
+    for folder, where in folders:
+        done = shortcuts.repair(folder, programs, moved, runner)
+        if done.fixed:
+            results.append(Result(
+                "shortcuts", where, Outcome.APPLIED,
+                f"{len(done.fixed)} pointed at the program's place on this computer "
+                f"({_some(done.fixed)})",
+            ))
+        if done.missing and where == "on the taskbar":
+            results.append(Result(
+                "shortcuts", "blank on the taskbar", Outcome.SKIPPED,
+                f"{_some(done.missing)}: not installed here; install it, or unpin it",
+            ))
+    return results
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
 def refresh_shell(env=None) -> Result:
@@ -840,6 +946,9 @@ def apply_startup(record: dict[str, Any], env=None, only=None) -> list[Result]:
     if not isinstance(entries, dict):
         return []
 
+    from .shortcuts import Programs  # noqa: PLC0415
+
+    programs = Programs(env)
     results: list[Result] = []
     for name, command in sorted(entries.items()):
         if not isinstance(name, str) or not isinstance(command, str) or not command.strip():
@@ -847,7 +956,13 @@ def apply_startup(record: dict[str, Any], env=None, only=None) -> list[Result]:
         if only is not None and name not in only:
             continue
         program = executable_of(command)
-        if not program or not Path(pathutil.to_posix(pathutil.expand(program, env.environ))).is_file():
+        if program and not programs.exists(program):
+            # Installed, but not where the old machine had it?
+            here = programs.find(program)
+            if here is not None:
+                rest = command.strip().removeprefix('"').removeprefix(program).removeprefix('"')
+                command, program = f'"{here.target}"{rest}', here.target
+        if not program or not programs.exists(program):
             results.append(
                 Result("startup", name, Outcome.SKIPPED,
                        f"{program or 'its program'} is not on this machine yet; "
@@ -1242,7 +1357,10 @@ def apply_personalization(record: dict[str, Any], env=None) -> list[Result]:
             continue
         if not isinstance(values, dict):
             continue
-        results.append(_write_setting(env, setting, values))
+        result = _write_setting(env, setting, values)
+        if slot == "accent_colour" and result.outcome is Outcome.APPLIED:
+            result = _set_accent_colour(env, values.get("AccentColor"), result)
+        results.append(result)
 
     if any(result.outcome is Outcome.APPLIED for result in results):
         _tell_windows_now(env, captured)
@@ -1370,6 +1488,59 @@ def _safe_setting_value(setting, name: str, value: Any) -> bool:
     if "\\" not in lowered:
         return True
     return lowered.startswith("c:\\windows\\") or lowered.startswith("%windir%\\")
+
+
+#: uxtheme.dll has these without names. Undocumented, so what the second says is
+#: checked with the first.
+_GET_USER_COLOR_PREFERENCE = 120
+_SET_USER_COLOR_PREFERENCE = 122
+
+
+def _set_accent_colour(env, colour: Any, written: Result) -> Result:
+    """Have Windows take on the accent colour, which writing it down does not do.
+
+    The registry value colours window frames. Settings, Start and every app
+    take their shades from a palette Windows works out when a colour is
+    *chosen*, so with only the value restored they all stayed blue. This is the
+    call the Settings app makes; the palette is Windows' own work.
+    """
+    if not touches_machine(env) or not isinstance(colour, int) or isinstance(colour, bool):
+        return written
+    if getattr(env, "other_account", False):
+        return Result(written.kind, written.name, Outcome.SKIPPED,
+                      "it can only be set for the account that is signed in; choose it in "
+                      "Settings, Personalisation, Colours")
+    try:
+        done = _choose_accent_colour(colour & 0xFFFFFFFF)
+    except Exception:  # noqa: BLE001 -- undocumented: it may be gone in the next Windows
+        log.warning("could not set the accent colour", exc_info=True)
+        done = False
+    if done:
+        return written
+    return Result(written.kind, written.name, Outcome.FAILED,
+                  "Windows did not take the colour; choose it in Settings, "
+                  "Personalisation, Colours")
+
+
+def _choose_accent_colour(colour: int) -> bool:  # pragma: no cover -- Windows only
+    import ctypes  # noqa: PLC0415
+
+    class Preference(ctypes.Structure):
+        _fields_ = [("start", ctypes.c_uint32), ("accent", ctypes.c_uint32)]
+
+    uxtheme = ctypes.WinDLL("uxtheme")
+    get, choose = uxtheme[_GET_USER_COLOR_PREFERENCE], uxtheme[_SET_USER_COLOR_PREFERENCE]
+    for function in (get, choose):
+        function.argtypes = [ctypes.POINTER(Preference), ctypes.c_int]
+        function.restype = ctypes.c_long
+    answer = choose(ctypes.byref(Preference(colour, colour)), 1)
+    now = Preference()
+    if answer != 0 or get(ctypes.byref(now), 0) != 0:
+        log.warning("the accent colour call answered 0x%08X", answer & 0xFFFFFFFF)
+        return False
+    log.info("accent colour chosen: 0x%08X", now.accent)
+    # The top byte is opacity, which Windows may write its own way.
+    return (now.accent ^ colour) & 0xFFFFFF == 0
 
 
 def _tell_windows_now(env, captured: dict) -> None:
@@ -1766,8 +1937,9 @@ def _apply_windhawk_export(archive: Path, install, env, runner) -> Result:
     if not install.has_cli:
         return Result(
             "app", "Windhawk mods", Outcome.SKIPPED,
-            "this backup was made by a newer Windhawk than the one installed here; "
-            "update Windhawk, then press Install again",
+            "they were saved by Windhawk 2, and the one installed here is older and cannot "
+            "read them; install Windhawk 2 from github.com/ramensoftware/windhawk/releases, "
+            "then press Install again",
         )
     if not env.is_windows and runner is process.run:
         return Result("app", "Windhawk mods", Outcome.SKIPPED, "not on Windows")
