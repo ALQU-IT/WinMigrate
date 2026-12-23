@@ -93,7 +93,9 @@ def test_a_second_restore_keeps_what_the_browser_did_since(backup, new_machine: 
     assert not report.replaced_profiles and str(history) in report.kept_files
 
 
-def test_another_backup_does_replace_it(backup, new_machine: Path, tmp_path: Path):
+def test_another_backup_does_replace_it(backup, new_machine: Path, tmp_path: Path, monkeypatch):
+    # Even within the same second, when both want the same folder name.
+    monkeypatch.setattr(restore_mod.time, "strftime", lambda *_: "20261223-012139")
     restore(backup, new_machine)
     assert restore(make_backup(tmp_path, "bob"), new_machine).replaced_profiles
 

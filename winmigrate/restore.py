@@ -1257,9 +1257,13 @@ def _set_aside(target: Path, archive_name: str, run: _Run) -> Path:
 def _replaced_folder(run: _Run) -> Path:
     """Where this restore keeps what it replaces. Made when something needs it."""
     if run.report.replaced_dir is None:
-        run.report.replaced_dir = (
-            run.destination / REPLACED_DIR / time.strftime("%Y%m%d-%H%M%S")
-        )
+        folder = first = run.destination / REPLACED_DIR / time.strftime("%Y%m%d-%H%M%S")
+        # Never one that another restore has used: two can start in one second.
+        number = 2
+        while folder.exists():
+            folder = first.with_name(f"{first.name}-{number}")
+            number += 1
+        run.report.replaced_dir = folder
     return run.report.replaced_dir
 
 
