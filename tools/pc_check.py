@@ -107,6 +107,23 @@ class Check:
         json.loads(said)
         return ""
 
+    def visual_studio(self) -> str:
+        from winmigrate.platform_win import Environment  # noqa: PLC0415
+        from winmigrate.scan import visualstudio  # noqa: PLC0415
+
+        found, problem = visualstudio.scan(Environment.live(), [])
+        if problem:
+            raise AssertionError(problem)
+        if not found:
+            raise Skipped("Visual Studio is not on this PC")
+        for one in found:
+            if not any(".Workload." in part for part in one["components"]):
+                raise AssertionError(f"no workload among the parts of {one['name']}")
+        return "\n".join(
+            f"{one['name']} ({one['product_id']}, {one['year']}): {len(one['components'])} parts"
+            for one in found
+        )
+
     def locked_file(self) -> str:
         root = self.profile("locked")
         locked = root / "Documents" / "open.pst"
@@ -354,6 +371,7 @@ def main() -> int:
     check.step("the window opens the way a double-click does", lambda: check.window(
         "-AsStarted", "-Picture", str(work / "window.png")))
     check.step("a scan of made-up files prints clean JSON", check.scan)
+    check.step("the parts of Visual Studio are found", check.visual_studio)
     check.step("a file another program holds open is backed up", check.locked_file)
     check.step("that backup passes inspect and verify", check.verify)
     check.step("files on a second drive get a shadow copy too", check.second_drive)
