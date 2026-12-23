@@ -128,6 +128,7 @@ winmigrate/
                      request, hands Windows' own default-apps policy a list
                      that removes itself after the next sign-in)
     tasks.py         scheduled tasks somebody made (reported, never re-created)
+    visualstudio.py  which parts of Visual Studio were chosen, via vswhere
     windhawk.py      Windhawk mods and settings, via Windhawk's own
                      windhawk-cli data export / import (2.x), or its
                      registry tree and mod folders by hand (1.x)
