@@ -2399,17 +2399,10 @@ def test_the_restore_page_warns_when_a_browser_here_is_already_in_use(
     wizard._refresh_restore_summary()
     text = wizard.restore_summary.cget("text")
     assert "Microsoft Edge — Person 1 has already been used on this computer" in text
-    # It says what to do, and what that costs: Replace is not browser-only.
-    assert "Replace files that are already here and differ" in text
-    assert "not only the browser" in text
+    # It says where the profile from here goes, and how to keep it instead.
+    assert "WinMigrate-Replaced" in text and "untick it" in text
 
-    # Ticking Replace is the remedy, so the warning goes.
-    wizard.overwrite_var.set(True)
-    wizard._refresh_restore_summary()
-    assert "already been used" not in wizard.restore_summary.cget("text")
-
-    # And a practice run writes nothing, so there is nothing to warn about.
-    wizard.overwrite_var.set(False)
+    # A practice run writes nothing, so there is nothing to warn about.
     wizard.dry_run_var.set(True)
     wizard._refresh_restore_summary()
     assert "already been used" not in wizard.restore_summary.cget("text")
@@ -2889,7 +2882,7 @@ def test_after_the_install_the_taskbar_is_set_again_from_what_was_kept(
     repinned: list[Path] = []
     monkeypatch.setattr(
         apply_mod, "repin_taskbar",
-        lambda path, env=None: repinned.append(path) or [
+        lambda path, *_args: repinned.append(path) or [
             Result("layout", "your taskbar", Outcome.APPLIED, "set again after the install")
         ],
     )

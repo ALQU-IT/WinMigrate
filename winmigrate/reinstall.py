@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -187,6 +188,7 @@ def write_artifacts(
                 json.dumps(without_versions(export), indent=2), encoding="utf-8"
             )
             artifacts.winget_import = path
+            _write_vsconfigs(directory, software.get("visual_studio"))
         if manual or launcher_games:
             path = directory / MANUAL_LIST_FILE
             path.write_text(
@@ -628,6 +630,64 @@ AFTER_INSTALL_NOTES: dict[str, str] = {
 }
 
 
+#: Visual Studio installs as a bare editor unless it is told which parts to
+#: bring. The restore writes the old machine's list under the package's name.
+VSCONFIG_SUFFIX = ".vsconfig"
+#: Since the 2026 edition the package's name no longer has the year in it.
+VISUAL_STUDIO = re.compile(
+    r"Microsoft\.VisualStudio\.(\d{4}\.\w+|(Community|Professional|Enterprise|BuildTools)(\.\w+)?)",
+    re.IGNORECASE,
+)
+VISUAL_STUDIO_TIMEOUT = 3 * 60 * 60
+VISUAL_STUDIO_BARE = (
+    "with its basic editor only; open Visual Studio Installer and pick the workloads you use"
+)
+
+
+def _write_vsconfigs(directory: Path, found: Any) -> None:
+    """The parts of each Visual Studio, in the form its own installer reads.
+
+    The names come out of a backup and end up in a file name and an installer,
+    so anything that is not shaped like one is left out.
+    """
+    for entry in _as_list(found):
+        if not isinstance(entry, dict):
+            continue
+        package = entry.get("winget_id")
+        components = [
+            name for name in _as_list(entry.get("components"))
+            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][\w.-]*", name, re.ASCII)
+        ]
+        if components and isinstance(package, str) and VISUAL_STUDIO.fullmatch(package):
+            (directory / f"{package}{VSCONFIG_SUFFIX}").write_text(
+                json.dumps({"version": "1.0", "components": components}, indent=2),
+                encoding="utf-8",
+            )
+
+
+def _install_visual_studio(package: "Package", folder: Path | None, runner, flags,
+                           cancelled, pause) -> "PackageResult":
+    """Visual Studio, with the parts the old machine had when they are known."""
+    configuration = folder / f"{package.identifier}{VSCONFIG_SUFFIX}" if folder else None
+    if configuration is not None and configuration.is_file():
+        # Replaces the arguments winget would have used, the quiet ones too.
+        override = f'--quiet --wait --norestart --config "{configuration}"'
+        answer = _install_one(
+            package, lambda command, timeout: runner(command, timeout=VISUAL_STUDIO_TIMEOUT),
+            (*flags, "--override", override), cancelled, pause,
+        )
+        if answer.outcome != "failed":
+            return answer
+        # A part this version no longer has must not cost the whole program.
+        log.warning("Visual Studio did not install with its workloads (%s); trying without",
+                    answer.detail)
+    answer = _install_one(package, runner, flags, cancelled, pause)
+    if answer.outcome == "installed":
+        answer.detail = f"{answer.detail}. {VISUAL_STUDIO_BARE}" if answer.detail else (
+            VISUAL_STUDIO_BARE)
+    return answer
+
+
 #: Office, among the packages. Not a winget id: it is installed from the
 #: configuration the restore wrote, with Microsoft's own deployment tool.
 OFFICE_ID = "Microsoft Office"
@@ -770,6 +830,10 @@ INSTALL_LOCATION_REQUIRED = 0x8A15005F
 NO_PACKAGE_FOUND = 0x8A150014
 #: The package is per user and refuses to be installed as administrator.
 PROHIBITS_ELEVATION = 0x8A150056
+#: The same refusal from winget itself, for a portable program (FFmpeg, Roblox)
+#: that goes into the user's own folders.
+ADMIN_PROHIBITED = 0x8A15007D
+NOT_AS_ADMINISTRATOR = frozenset({PROHIBITS_ELEVATION, ADMIN_PROHIBITED})
 #: Windows installs one thing at a time, and something else is being installed
 #: -- on a new machine, very often its own first round of updates.
 INSTALLER_BUSY = 0x8A150102
@@ -786,8 +850,11 @@ RESTART_TO_FINISH = frozenset({0x8A150109, 0x8A15010B})
 REASONS = {
     NO_PACKAGE_FOUND: "winget no longer has this package -- it is on the by-hand list",
     INSTALL_LOCATION_REQUIRED: "this package has to be told where to install",
-    PROHIBITS_ELEVATION: "it does not install as administrator; install it yourself, from "
-    "its website or with winget in an ordinary Terminal window",
+    **dict.fromkeys(
+        NOT_AS_ADMINISTRATOR,
+        "it does not install as administrator; install it yourself, from "
+        "its website or with winget in an ordinary Terminal window",
+    ),
     0x8A150008: "its download failed; try again later",
     0x8A150010: "it has no installer for this kind of PC",
     0x8A150011: "its download does not match what winget expects, usually because the "
@@ -971,6 +1038,8 @@ def install_packages(
             on_start(index, package)
         if package.source == OFFICE_SOURCE:
             answer = install_office(folder, runner, flags, environ)
+        elif VISUAL_STUDIO.fullmatch(package.identifier):
+            answer = _install_visual_studio(package, folder, runner, flags, cancelled, pause)
         else:
             answer = _install_one(package, runner, flags, cancelled, pause)
         if answer.code == INSTALL_LOCATION_REQUIRED:
@@ -983,7 +1052,7 @@ def install_packages(
             if retry.present:
                 retry.detail = f"installed into {location}"
             answer = retry
-        if answer.code == PROHIBITS_ELEVATION and as_user is not None:
+        if answer.code in NOT_AS_ADMINISTRATOR and as_user is not None:
             log.info("%s will not install as administrator; trying as the user",
                      package.identifier)
             result = as_user(install_command(package, flags), PACKAGE_TIMEOUT, cancelled)

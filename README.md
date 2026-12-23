@@ -130,9 +130,19 @@ are skipped — matching by content, not by size.
 Desktop, Documents, Pictures and the rest go where *this* Windows keeps them,
 which with OneDrive's folder backup on is not the profile folder itself; the
 report names the ones that went elsewhere. Settings that name the old user
-folder are rewritten to the new one. Shortcuts and the programs' own files in
-AppData are copied as they are, so one of those can still name the old folder
-when the user name changed.
+folder are rewritten to the new one. The programs' own files in AppData are
+copied as they are, so one of those can still name the old folder when the user
+name changed.
+
+A program is often in another folder on the new machine. Shortcuts on the
+desktop, in the Startup folder and on the taskbar, and the programs that start
+when you sign in, are pointed at where it is now, going by its own Start menu
+shortcut. A taskbar pin whose program did not install is left off.
+
+A Chromium browser that has already been used on this computer (Edge nearly
+always has) gets the old profile whole: the one that is here is moved to
+`WinMigrate-Replaced\`, except for the passwords and cookies saved on this
+computer, which stay. While the browser is running its profile is left alone.
 
 Close the browsers and Outlook before restoring. Their profiles are the files
 being put back, they rewrite them on their own schedule, and half a database
@@ -402,8 +412,9 @@ your clipboard for a single paste, and the window says which of the two
 happened instead of naming a page that is not on screen. What the
 browser writes is plaintext, so it is staged as encrypted-only material: inside
 the bundle it is encrypted, in the plaintext sidecar it is a redacted stub, on
-restore it lands in `WinMigrate-Passwords\` with an import-then-delete
-instruction, and the window offers to delete the export from this machine once
+restore it lands in `WinMigrate-Passwords\` with an instruction to import it,
+and deletes itself once you have, or after seven days if you have not (a notice
+comes the day before, and the backup keeps its copy); and the window offers to delete the export from this machine once
 the bundle holds it. It likewise detects and reinstalls your
 Office edition without ever extracting a product key: the generated
 configuration contains no `PIDKEY`, and the only licence detail recorded is the

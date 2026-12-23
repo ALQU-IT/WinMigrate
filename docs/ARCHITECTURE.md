@@ -83,6 +83,9 @@ winmigrate/
   presets.py         named exclusion presets (device backups, VM images, ...)
   odt.py             Office Deployment Tool configuration generation
   reinstall.py       the reinstall artifacts, and running winget/Office setup
+  browserswap.py     a browser profile already used here makes way as a whole
+  shortcuts.py       shortcuts whose program is in another place on this machine
+  taskband.py        the taskbar's list of pins, as far as it must be understood
   afterinstall.py    what a restore asks again once the programs are there
   report.py          rich rendering of the preview, capture and restore reports
   errors.py          exception hierarchy
@@ -272,9 +275,17 @@ that: it works out which installed browsers have local (un-synced) passwords,
 opens the browser at its password page on request, and ingests the CSV the user
 produced -- sanity-checking it is a password export by its header, never reading
 the rows. The CSV is captured as encrypted-only material, restored into a named
-`WinMigrate-Passwords\` folder with an import-then-delete instruction, and the
+`WinMigrate-Passwords\` folder with an instruction to import it, and the
 plaintext source is shredded (best effort) once it is in the bundle. A browser
 with sync on is not offered at all: its passwords return on sign-in.
+
+On the new machine the restored file deletes itself. `passwordcleanup.py` leaves
+a scheduled task, without administrator rights, that watches only the *size* of
+the browser's `Login Data`: an import makes it grow by some 300 bytes a password.
+Seen twice, the file is deleted; with fewer than 20 passwords the growth proves
+nothing, and only the seven-day limit applies. The task is run once during the
+restore, and when that fails the report still tells the person to delete the file.
+Reading the store to be certain would break the rule above.
 
 "Opens the browser at its password page" is as close as a browser permits.
 Chromium filters the addresses another program hands it at startup down to

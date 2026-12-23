@@ -5,9 +5,10 @@ Everything here happens inside one new folder (and, when the PC has a second
 fixed drive, one new folder there that is removed again). It starts no
 installer, writes no registry value, applies no settings and never reads the
 real profile. The one thing it does to the machine is ask Windows for shadow
-copies, which WinMigrate removes itself; the last backup check proves that.
+copies, which WinMigrate removes itself; the last backup check proves that. One check
+adds a task to Windows' scheduler for a moment, and removes it again.
 
-The checks that need the finished program run the two executables. The two
+The checks that need the finished program run the two executables. The ones
 that cannot be reached from outside import the package beside this script.
 """
 
@@ -264,6 +265,134 @@ class Check:
             raise AssertionError(f"nothing was salvaged:\n{said}")
         return f"{len(sound)} of 6 photos came back\n{_tail(said)}"
 
+    def shortcuts(self) -> str:
+        """Windows' own shortcut object is the judge of ours."""
+        import json  # noqa: PLC0415
+
+        from winmigrate import shortcuts  # noqa: PLC0415
+
+        folder = self.work / "shortcuts"
+        old, new = folder / "old it's here" / "tool.exe", folder / "new \u6e38" / "tool.exe"
+        for program in (old, new):
+            program.parent.mkdir(parents=True)
+            program.write_bytes(b"MZ")
+        link = folder / "Tool.lnk"
+        quoted = {name: str(path).replace("'", "''") for name, path in
+                  {"link": link, "old": old}.items()}
+        made = process.powershell(
+            f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{quoted['link']}'); "
+            f"$s.TargetPath = '{quoted['old']}'; $s.Arguments = '--one \"two three\"'; $s.Save()")
+        if not made.ok:
+            raise AssertionError(f"no shortcut to test with: {made.summary()}")
+        found = shortcuts.read(link)
+        if found is None or Path(found.target) != old or found.arguments != '--one "two three"':
+            raise AssertionError(f"read as {found}")
+        old.unlink()
+        answer = process.powershell(shortcuts.retarget_script(link, str(new)))
+        found = shortcuts.read(link)
+        if not answer.ok or Path(found.target) != new or found.arguments != '--one "two three"':
+            raise AssertionError(f"repaired as {found}: {answer.summary()}")
+
+        # And everything in this PC's Start menu, which is only read.
+        listed = process.powershell(
+            "$w = New-Object -ComObject WScript.Shell; "
+            "ConvertTo-Json -Compress @(Get-ChildItem -LiteralPath "
+            "\"$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\" -Recurse -Filter *.lnk "
+            "| ForEach-Object { @{ path = $_.FullName; "
+            "target = $w.CreateShortcut($_.FullName).TargetPath } })", timeout=120)
+        rows = json.loads(listed.stdout or "[]")
+        read = 0
+        for row in rows:
+            ours = shortcuts.read(Path(row["path"]))
+            target = os.path.expandvars(ours.target) if ours is not None else ""
+            if target:
+                read += 1
+                if target.casefold() != (row["target"] or "").casefold():
+                    raise AssertionError(f"{row['path']}: {target!r}, Windows: {row['target']!r}")
+        return f"{read} of {len(rows)} Start menu shortcuts name a file, all as Windows says"
+
+    def password_files(self) -> str:
+        """The clean-up script, run by hand with made-up files and a made-up browser."""
+        import json  # noqa: PLC0415
+
+        from winmigrate import passwordcleanup as cleanup  # noqa: PLC0415
+        from winmigrate.platform_win import Environment  # noqa: PLC0415
+        from winmigrate.util import hashing  # noqa: PLC0415
+
+        env = Environment.fixture(self.work / "passw\u00f6rter it's", {})
+        folder = env.profile_root / "WinMigrate-Passwords"
+        store = env.appdata_local() / "BraveSoftware/Brave-Browser/User Data/Default/Login Data"
+        store.parent.mkdir(parents=True)
+        files = []
+        for name, browser, rows in (("brave", "brave", 100), ("edge", "edge", 5)):
+            path = folder / f"{name}-passwords.csv"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("url,username,password\n" + "https://a.example,me,made up\n" * rows, encoding="utf-8")
+            files.append({"path": str(path), "sha256": hashing.hash_file(path), "rows": rows,
+                          "browser": browser, "label": name.title(), "key": name})
+        brave, edge = (Path(file["path"]) for file in files)
+        store.write_bytes(b"x" * 40960)
+
+        # First through Windows' own scheduler, as a restore does it.
+        done: list[str] = []
+
+        def runner(command: list[str], timeout: int = 60):
+            answer = process.run(command, timeout=timeout)
+            done.append(f"{command[1]}: {answer.summary() if not answer.ok else 'ok'}")
+            return answer
+
+        problem = cleanup.arrange(files, env, runner)
+        state_path = env.appdata_local() / "WinMigrate" / cleanup.STATE_NAME
+        script = state_path.with_name(cleanup.SCRIPT_NAME)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        process.run(["schtasks", "/delete", "/tn", state["task"], "/f"], timeout=60)
+        if not done[0].endswith("ok"):
+            raise AssertionError(f"Windows refused the task: {done}")
+
+        def look(**changes) -> dict:
+            if changes:
+                state_path.write_text(
+                    json.dumps(json.loads(state_path.read_text(encoding="utf-8")) | changes),
+                    encoding="utf-8")
+            answer = process.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script)], timeout=120)
+            if answer.returncode != 0 or answer.stderr.strip():
+                raise AssertionError(f"the script ended with {answer.returncode}: {answer.stderr}")
+            return json.loads(state_path.read_text("utf-8")) if state_path.is_file() else {}
+
+        def expect(here: set[Path], when: str) -> None:
+            found = set(folder.glob("*.csv")) if folder.is_dir() else set()
+            if found != here:
+                raise AssertionError(f"{when}: {sorted(path.name for path in found)}")
+
+        look()
+        expect({brave, edge}, "nothing imported yet")
+        store.write_bytes(b"x" * 45056)  # one password saved by hand
+        look()
+        look()
+        expect({brave, edge}, "one password saved")
+        store.write_bytes(b"x" * 71680)
+        look()
+        expect({brave, edge}, "just imported")
+        look()
+        expect({edge}, "imported ten minutes ago")
+        now = int(time.time())
+        warned = look(deadline=now + 3600)
+        expect({edge}, "the day before")
+        if not warned.get("warned"):
+            raise AssertionError("no notice the day before")
+        look(deadline=now - 10)
+        expect({edge}, "less than a day after the notice")
+        look(warned=now - 90000)
+        expect(set(), "a day after the notice")
+        notice = folder / cleanup.NOTICE_NAME
+        if "edge-passwords.csv" not in notice.read_text(encoding="utf-8-sig"):
+            raise AssertionError("the note does not name the file")
+        if state_path.exists() or script.exists():
+            raise AssertionError("it did not remove itself")
+        return f"started by Windows: {problem or 'yes'}"
+
     def as_signed_in_user(self) -> str:
         from winmigrate import winlaunch  # noqa: PLC0415
         from winmigrate.gui import elevate  # noqa: PLC0415
@@ -377,6 +506,8 @@ def main() -> int:
     check.step("files on a second drive get a shadow copy too", check.second_drive)
     check.step("dates, flags, long paths and replaced files", check.restore)
     check.step("a damaged backup gives back what is sound", check.salvage)
+    check.step("shortcuts are read, and repaired, as Windows does it", check.shortcuts)
+    check.step("restored password files delete themselves", check.password_files)
     check.step("a command can run as the signed-in user", check.as_signed_in_user)
     check.step("stopping while Windows makes the shadow copy", check.cancel)
     check.say(f"{check.failed} failed" if check.failed else "nothing failed")
