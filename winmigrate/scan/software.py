@@ -304,6 +304,8 @@ class SoftwareInventory:
     join_stats: "JoinStats | None" = None
     #: What Intune's records say: scan.intune.CompanyPortal, or None.
     company_portal: Any = None
+    #: Each Visual Studio and its chosen parts; see scan.visualstudio.
+    visual_studio: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def reinstallable(self) -> list[SoftwareEntry]:
@@ -382,6 +384,7 @@ class SoftwareInventory:
                 {"company_portal": self.company_portal.to_json()}
                 if self.company_portal is not None and self.company_portal.apps else {}
             ),
+            **({"visual_studio": self.visual_studio} if self.visual_studio else {}),
             "diagnostics": self.join_stats.to_json() if self.join_stats else {},
             "notes": list(self.notes),
         }
@@ -1347,6 +1350,8 @@ def scan_software(env: Environment) -> SoftwareInventory:
                 + ")"
             )
 
+        _note_visual_studio(env, inventory)
+
     _note_company_apps(env, inventory)
 
     stats = inventory.join_stats
@@ -1360,6 +1365,19 @@ def scan_software(env: Environment) -> SoftwareInventory:
             f"(examples: {', '.join(stats.unjoined_identifiers[:5])})"
         )
     return inventory
+
+
+def _note_visual_studio(env: Environment, inventory: SoftwareInventory) -> None:
+    """Record which parts of Visual Studio to ask for again."""
+    from . import visualstudio  # noqa: PLC0415
+
+    identifiers = [identifier for identifier, _ in packages_from_export(inventory.winget_export)]
+    inventory.visual_studio, problem = visualstudio.scan(env, identifiers)
+    if problem:
+        inventory.notes.append(
+            f"the parts chosen in Visual Studio's installer could not be read ({problem}), "
+            "so it will come back with only its basic editor"
+        )
 
 
 def _note_company_apps(env: Environment, inventory: SoftwareInventory) -> None:
