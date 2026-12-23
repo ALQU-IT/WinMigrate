@@ -412,8 +412,9 @@ your clipboard for a single paste, and the window says which of the two
 happened instead of naming a page that is not on screen. What the
 browser writes is plaintext, so it is staged as encrypted-only material: inside
 the bundle it is encrypted, in the plaintext sidecar it is a redacted stub, on
-restore it lands in `WinMigrate-Passwords\` with an import-then-delete
-instruction, and the window offers to delete the export from this machine once
+restore it lands in `WinMigrate-Passwords\` with an instruction to import it,
+and deletes itself once you have, or after seven days if you have not (a notice
+comes the day before, and the backup keeps its copy); and the window offers to delete the export from this machine once
 the bundle holds it. It likewise detects and reinstalls your
 Office edition without ever extracting a product key: the generated
 configuration contains no `PIDKEY`, and the only licence detail recorded is the

@@ -33,6 +33,7 @@ from . import browserswap
 from . import bundle as bundle_mod
 from . import keepawake
 from . import manifest as manifest_mod
+from . import passwordcleanup
 from . import relocate
 from .errors import IntegrityError, ManifestError, WinMigrateError
 from .models import Followup, Note, Severity
@@ -306,6 +307,12 @@ def restore(
             if options.apply_settings:
                 _apply_settings(report, destination, options.items)
                 _settle_followups(report)
+            try:
+                passwordcleanup.after_restore(
+                    report, destination, report.settings_env or settings_environment(destination)
+                )
+            except Exception:  # noqa: BLE001 -- the restore itself already succeeded
+                log.warning("could not see to the password files", exc_info=True)
     report.duration_seconds = time.monotonic() - started
     return report
 
