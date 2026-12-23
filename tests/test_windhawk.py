@@ -155,6 +155,37 @@ def test_once_installed_windhawk_imports_it_itself_and_only_once(tmp_path: Path)
         "data", "import", str(archive),
     ]
     assert "--confirm-app-restart" in command
+    assert "--yes" in command  # without it Windhawk 2 refuses, exit code 2
+
+
+def test_mods_already_here_are_saved_before_the_import_replaces_them(tmp_path: Path):
+    env, _ = installed(tmp_path)
+    env.registry[r"HKLM\SOFTWARE\Windhawk\Engine\Mods\mine"] = {"Disabled": 0}
+    archive = archive_in(tmp_path)
+    ran = []
+
+    def windhawk_cli(command, timeout=None):
+        ran.append(command[command.index("data") + 1])
+        if "--out" in command:
+            Path(command[command.index("--out") + 1]).write_text("mine", encoding="utf-8")
+        return CommandResult(command, 0)
+
+    result = apply_mod.apply_windhawk(archive, env=env, runner=windhawk_cli)
+
+    before = archive.with_name(apply_mod.WINDHAWK_BEFORE)
+    assert ran == ["export", "import"]
+    assert before.read_text(encoding="utf-8") == "mine" and str(before) in result.detail
+
+
+def test_mods_that_cannot_be_saved_first_are_not_replaced(tmp_path: Path):
+    env, _ = installed(tmp_path)
+    env.registry[r"HKLM\SOFTWARE\Windhawk\Engine\Mods\mine"] = {"Disabled": 0}
+    runner = Runner(ok=False)
+
+    result = apply_mod.apply_windhawk(archive_in(tmp_path), env=env, runner=runner)
+
+    assert result.outcome is apply_mod.Outcome.FAILED and "nothing was changed" in result.detail
+    assert len(runner.ran) == 1 and "export" in runner.ran[0]
 
 
 def test_a_failed_import_is_reported_and_tried_again_next_time(tmp_path: Path):

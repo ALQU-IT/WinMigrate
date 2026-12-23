@@ -170,9 +170,11 @@ def export_command(install: WindhawkInstall, out: Path) -> list[str]:
 
 
 def import_command(install: WindhawkInstall, archive: Path) -> list[str]:
+    """Windhawk refuses an import without ``--yes`` (exit code 2), since it
+    replaces the settings of mods it already has: see :func:`has_mods`."""
     return [
         str(install.cli), "--app-root", str(install.folder), "--quiet",
-        "data", "import", str(archive), "--confirm-app-restart",
+        "data", "import", str(archive), "--confirm-app-restart", "--yes",
     ]
 
 
@@ -252,6 +254,12 @@ def mod_names(tree: dict[str, dict[str, list]]) -> list[str]:
     return sorted({
         key[len(prefix):].split("\\", 1)[0] for key in tree if key.startswith(prefix)
     })
+
+
+def has_mods(env: Environment, install: WindhawkInstall) -> bool:
+    """Whether an import here could replace something. A portable copy keeps its
+    mods in files, not the registry, so it is taken to have some."""
+    return install.portable or bool(mod_names(read_tree(env, install)))
 
 
 def _scan_legacy(env: Environment, install: WindhawkInstall, out_dir: Path | None):

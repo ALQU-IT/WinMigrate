@@ -1881,6 +1881,8 @@ def _first_line(text: str | None) -> str:
 # --- Windhawk: its own import, once it is installed --------------------------
 WINDHAWK_IMPORT_TIMEOUT = 15 * 60
 WINDHAWK_DONE = "windhawk-imported"
+#: What Windhawk held here before the import, beside the backup.
+WINDHAWK_BEFORE = "windhawk-before-restore.json"
 
 
 def windhawk_archive(directory: Path) -> Path | None:
@@ -1943,12 +1945,31 @@ def _apply_windhawk_export(archive: Path, install, env, runner) -> Result:
         )
     if not env.is_windows and runner is process.run:
         return Result("app", "Windhawk mods", Outcome.SKIPPED, "not on Windows")
+    # The import replaces the settings of mods that are already here, so those
+    # are saved first. A copy from an earlier try is kept: it is the original.
+    before = archive.with_name(WINDHAWK_BEFORE)
+    saved = before.is_file()
+    if not saved and windhawk_mod.has_mods(env, install):
+        kept = runner(
+            windhawk_mod.export_command(install, before), timeout=windhawk_mod.EXPORT_TIMEOUT
+        )
+        if not kept.ok or not before.is_file():
+            before.unlink(missing_ok=True)
+            return Result(
+                "app", "Windhawk mods", Outcome.FAILED,
+                "Windhawk already has mods here and they could not be saved first, so "
+                f"nothing was changed: {kept.summary()}",
+            )
+        saved = True
     completed = runner(
         windhawk_mod.import_command(install, archive), timeout=WINDHAWK_IMPORT_TIMEOUT
     )
     if not completed.ok:
         return Result("app", "Windhawk mods", Outcome.FAILED, completed.summary())
-    return Result("app", "Windhawk mods", Outcome.APPLIED, "reinstalled with their settings")
+    detail = "reinstalled with their settings"
+    if saved:
+        detail += f"; the mods that were here before are saved in {before}"
+    return Result("app", "Windhawk mods", Outcome.APPLIED, detail)
 
 
 def _apply_windhawk_files(archive: Path, install, env, runner) -> Result:
