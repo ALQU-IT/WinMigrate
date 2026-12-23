@@ -739,7 +739,12 @@ def test_an_older_backup_says_that_the_workloads_are_missing(tmp_path: Path):
     assert "workloads" in result.detail
 
 
-@pytest.mark.parametrize("name", ["../../evil", "Microsoft.VisualStudio.2022.Community/x", "Git.Git"])
+def test_visual_studio_2026_has_no_year_in_its_name(tmp_path: Path):
+    studio_folder(tmp_path, {"winget_id": "Microsoft.VisualStudio.Community", "components": ["A.B"]})
+    assert list(tmp_path.rglob("Microsoft.VisualStudio.Community.vsconfig"))
+
+
+@pytest.mark.parametrize("name", ["Microsoft.VisualStudio.Locator", "../../evil", "Microsoft.VisualStudio.2022.Community/x", "Git.Git"])
 def test_only_visual_studio_names_a_configuration(tmp_path: Path, name):
     folder = studio_folder(tmp_path, {"winget_id": name, "components": ["A.B"]})
     assert not list(tmp_path.rglob("*.vsconfig")) and folder.is_dir()

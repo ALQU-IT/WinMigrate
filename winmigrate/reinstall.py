@@ -633,7 +633,11 @@ AFTER_INSTALL_NOTES: dict[str, str] = {
 #: Visual Studio installs as a bare editor unless it is told which parts to
 #: bring. The restore writes the old machine's list under the package's name.
 VSCONFIG_SUFFIX = ".vsconfig"
-VISUAL_STUDIO = re.compile(r"Microsoft\.VisualStudio\.\d{4}\.\w+", re.IGNORECASE)
+#: Since the 2026 edition the package's name no longer has the year in it.
+VISUAL_STUDIO = re.compile(
+    r"Microsoft\.VisualStudio\.(\d{4}\.\w+|(Community|Professional|Enterprise|BuildTools)(\.\w+)?)",
+    re.IGNORECASE,
+)
 VISUAL_STUDIO_TIMEOUT = 3 * 60 * 60
 VISUAL_STUDIO_BARE = (
     "with its basic editor only; open Visual Studio Installer and pick the workloads you use"

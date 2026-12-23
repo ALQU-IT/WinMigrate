@@ -277,20 +277,28 @@ def _repair_one(shortcut: Shortcut, programs: Programs, moved, runner) -> bool:
 
 
 def retarget_script(path: Path, target: str) -> str:
-    """Windows' own shortcut object: it keeps everything this does not set."""
+    """Explorer's own shortcut object: it keeps everything this does not set.
+
+    Not the better known ``WScript.Shell``, which refuses a path with a letter
+    from outside the PC's own language. It is only asked for the icon, where an
+    answer with such letters lost ("?") leaves the icon alone.
+    """
     def quoted(text) -> str:
         # PowerShell takes the typographic quotes for quotes as well.
         return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", str(text)) + "'"
 
     return (
         "$ErrorActionPreference = 'Stop'; "
-        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut({quoted(path)}); "
-        "$icon = ($s.IconLocation -split ',')[0]; "
-        f"$s.TargetPath = {quoted(target)}; "
-        f"$s.WorkingDirectory = Split-Path -Parent {quoted(target)}; "
-        "if ($icon -and -not (Test-Path -LiteralPath "
+        f"$path = {quoted(path)}; $target = {quoted(target)}; "
+        "$icon = ((New-Object -ComObject WScript.Shell).CreateShortcut($path)"
+        ".IconLocation -split ',')[0]; "
+        "$s = (New-Object -ComObject Shell.Application).NameSpace((Split-Path -Parent $path))"
+        ".ParseName((Split-Path -Leaf $path)).GetLink; "
+        "$s.Path = $target; "
+        "$s.WorkingDirectory = Split-Path -Parent $target; "
+        "if ($icon -and -not $icon.Contains('?') -and -not (Test-Path -LiteralPath "
         "([Environment]::ExpandEnvironmentVariables($icon)))) "
-        f"{{ $s.IconLocation = {quoted(target + ',0')} }}; "
+        "{ $s.SetIconLocation($target, 0) }; "
         "$s.Save()"
     )
 
