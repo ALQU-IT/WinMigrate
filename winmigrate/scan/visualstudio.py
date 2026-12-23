@@ -75,19 +75,30 @@ def parse(text: str, winget_ids: list[str]) -> list[dict[str, Any]]:
         })
         if not product or not components:
             continue
-        catalog = instance.get("catalog")
-        year = catalog.get("productLineVersion") if isinstance(catalog, dict) else None
+        name = str(instance.get("displayName") or product)
+        year = _year(name, instance.get("catalog"))
+        prerelease = bool(instance.get("isPrerelease"))
         found.append({
-            "name": str(instance.get("displayName") or product),
+            "name": name,
             "product_id": product,
-            "year": str(year or ""),
-            "prerelease": bool(instance.get("isPrerelease")),
-            "winget_id": winget_id(
-                product, str(year or ""), bool(instance.get("isPrerelease")), winget_ids
-            ),
+            "year": year,
+            "prerelease": prerelease,
+            "winget_id": winget_id(product, year, prerelease, winget_ids),
             "components": components,
         })
     return found
+
+
+def _year(name: str, catalog: Any) -> str:
+    """The year in the product's name, which is what winget's ids go by.
+
+    The catalogue has a field for it, but Visual Studio 2026 says "18" there.
+    """
+    line = catalog.get("productLineVersion") if isinstance(catalog, dict) else None
+    for text in (str(line or ""), name):
+        if match := re.search(r"\b20\d\d\b", text):
+            return match.group()
+    return ""
 
 
 def winget_id(product: str, year: str, prerelease: bool, winget_ids: list[str]) -> str | None:
@@ -108,7 +119,8 @@ def winget_id(product: str, year: str, prerelease: bool, winget_ids: list[str]) 
         if (
             edition in parts
             and ("preview" in parts or "insiders" in parts) == prerelease
-            and (not years or years == [year])
+            # Since 2026 the ids carry no year; before that they all did.
+            and (years == [year] if years else year >= "2026")
         ):
             fits.append((not years, identifier))
     # An id that names the year is the better answer than one that does not.

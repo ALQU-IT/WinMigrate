@@ -55,6 +55,17 @@ def test_the_parts_of_one_edition_are_never_matched_to_another():
     assert pick("Microsoft.VisualStudio.Product.Ssms", "21", False, [COMMUNITY]) is None
 
 
+def test_visual_studio_2026_calls_itself_18_and_is_still_found():
+    """As GitHub's Windows machine reports it. winget's ids stopped naming the
+    year with this one, so a 2022 must not be taken for it."""
+    unnamed = "Microsoft.VisualStudio.Community"
+    new = instance(year="18") | {"displayName": "Visual Studio Community 2026"}
+    old = instance(year="2022")
+
+    found = visualstudio.parse(json.dumps([new, old]), [unnamed])
+    assert [(one["year"], one["winget_id"]) for one in found] == [("2026", unnamed), ("2022", None)]
+
+
 def test_a_machine_without_visual_studio_is_not_a_problem():
     missing = lambda command: CommandResult(command, None, error=f"{command[0]} not found")  # noqa: E731
     assert visualstudio.scan(ENV, [], runner=missing) == ([], None)
