@@ -196,6 +196,12 @@ def test_what_works_or_is_no_program_is_left_alone(machine: Machine):
     assert (good.read_bytes(), paper.read_bytes()) == before
 
 
+def test_quotes_around_the_program_are_not_part_of_its_name(tmp_path: Path):
+    """As in Miniconda's own shortcuts."""
+    found = shortcuts.read(lnk(tmp_path / "a.lnk", r'"C:\Windows\powershell.exe"'))
+    assert found is not None and found.target == r"C:\Windows\powershell.exe"
+
+
 def test_quotes_in_a_name_stay_inside_the_script():
     script = shortcuts.retarget_script(Path("Bob's.lnk"), "C:\\a\u2019; calc\\b.exe")
     assert "'Bob''s.lnk'" in script and "'C:\\a\u2019\u2019; calc\\b.exe'" in script

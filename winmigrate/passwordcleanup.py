@@ -164,7 +164,8 @@ foreach ($folder in @($state.folders)) {
     try { [IO.Directory]::Delete($folder) } catch { }  # only when it is empty
 }
 Remove-Item -LiteralPath $statePath, $PSCommandPath -Force
-& "$env:SystemRoot\System32\schtasks.exe" /delete /tn $state.task /f | Out-Null
+$ErrorActionPreference = 'SilentlyContinue'  # or its first word of complaint ends this
+& "$env:SystemRoot\System32\schtasks.exe" /delete /tn $state.task /f 2>&1 | Out-Null
 """
 
 

@@ -102,6 +102,8 @@ def read(path: Path) -> Shortcut | None:
         environment = blocks.get(_ENVIRONMENT_BLOCK)
         if not target and environment:
             target = _text(environment, 8 + 260, 2)
+        # Some installers write the quotes of a command line into the path.
+        target = target.strip().strip('"')
         return Shortcut(path, target, arguments.strip(), _app_id(blocks.get(_PROPERTY_BLOCK)))
     except (OSError, struct.error, IndexError):
         log.debug("could not read the shortcut %s", path, exc_info=True)
