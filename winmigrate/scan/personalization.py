@@ -169,6 +169,15 @@ SETTINGS: tuple[Setting, ...] = (
         values=("AccentColor", "ColorizationColor", "ColorizationAfterglow",
                 "AccentColorInactive", "ColorPrevalence", "EnableWindowColorization"),
     ),
+    # The shades Windows mixes from the accent colour (Explorer\Accent) are not
+    # carried: Windows makes them again itself from AccentColor.
+    Setting(
+        slot="accent_source",
+        key=r"Control Panel\Desktop",
+        title="Accent colour from the background",
+        why="Whether Windows picks the accent colour from the picture by itself.",
+        values=("AutoColorization",),
+    ),
     Setting(
         slot="mouse",
         key=r"Control Panel\Mouse",

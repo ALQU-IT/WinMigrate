@@ -68,6 +68,20 @@ def test_only_the_named_values_travel_out_of_a_shared_key():
     }
 
 
+def test_whether_windows_picks_the_accent_colour_itself_travels():
+    """Without it, a colour chosen by hand and one taken from the background
+    look the same in the backup, and the new machine keeps its own answer."""
+    desktop = r"HKCU\Control Panel\Desktop"
+    (item,), _ = personalization.scan_personalization(
+        env_with({desktop: {"AutoColorization": 1, "UserPreferencesMask": b"\x90"}})
+    )
+    assert item.record["settings"] == {"accent_source": {"AutoColorization": 1}}
+
+    target = env_with({})
+    apply_mod.apply_personalization(item.record, target)
+    assert target.registry[desktop] == {"AutoColorization": 1}
+
+
 def test_a_setting_nobody_ever_set_is_not_invented():
     """Absent and "off" are different answers, and a restore that turns one into
     the other is inventing settings nobody chose."""
